@@ -268,7 +268,6 @@ export class SkillsRegistry {
     const searchRoots = [
       path.join(this.workspaceRoot, ".yokerun", "skills"),
       path.join(this.workspaceRoot, ".claude", "skills"),
-      path.join(this.workspaceRoot, ".opencode", "skills"),
       path.join(this.workspaceRoot, "skills"),
       ...(this.dataDir ? [path.join(this.dataDir, "skills")] : []),
     ];

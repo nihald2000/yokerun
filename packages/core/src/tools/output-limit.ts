@@ -13,7 +13,7 @@ export interface TruncatedToolOutput {
 }
 
 /**
- * Enforces the 50 KB / 2,000-line tool output cap (§0.2 opencode, §6 Phase D).
+ * Enforces the 50 KB / 2,000-line tool output cap (§0.2, §6 Phase D).
  * Saves oversized output under `<workspaceRoot>/.yokerun/outputs/<callId>.txt`
  * and returns the head, the tail, the path, and instructions to page or grep it.
  */

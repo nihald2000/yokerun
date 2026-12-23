@@ -93,7 +93,7 @@ async function transpileTsIfNeeded(code: string): Promise<string> {
 }
 
 /**
- * Cloudflare-style Code Mode engine for Yokerun:
+ * Isolated Code Mode engine for Yokerun:
  * - Converts connected MCP tools (and optionally workspace tools) into a typed TypeScript API.
  * - Exposes `codemode_search` (on-demand schema discovery) + `codemode_execute` (isolated VM + RPC bridge).
  * - Zero ambient authority inside the sandbox: no fs, net, fetch, process, or env vars; credentials stay in supervisor.
@@ -164,7 +164,7 @@ export class CodeModeEngine {
   }
 
   /**
-   * Generates a Cloudflare-style `declare const codemode` TypeScript definition for all bindings.
+   * Generates a typed `declare const codemode` TypeScript definition for all bindings.
    */
   generateTypeScriptApi(filter?: { namespace?: string; query?: string; limit?: number }): {
     typescript: string;

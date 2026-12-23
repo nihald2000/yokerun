@@ -40,7 +40,7 @@ function makeToolMsg(id: string, callId: string, tool: string, output: string, e
   };
 }
 
-describe("Yokerun v1.4 Features (Cloudflare Code Mode, Dynamic 200k-1M+ Context Engine & Rust Engine)", () => {
+describe("Yokerun v1.4 Features (Isolated Code Mode, Dynamic 200k-1M+ Context Engine & Rust Engine)", () => {
   it("scales context budgets proportionally across 32k, 200k, 1M, and 2M with Rust/TS 1:1 parity", () => {
     const repoRoot = process.cwd();
     for (const window of [32_000, 128_000, 200_000, 400_000, 1_000_000, 2_000_000]) {
@@ -152,7 +152,7 @@ describe("Yokerun v1.4 Features (Cloudflare Code Mode, Dynamic 200k-1M+ Context 
     }
   });
 
-  it("runs Cloudflare-style Code Mode: TypeScript API generation, multi-call RPC chaining, and PreToolUse hook blocking", async () => {
+  it("runs isolated Code Mode: TypeScript API generation, multi-call RPC chaining, and PreToolUse hook blocking", async () => {
     const ws = makeTempDir("yokerun-v14-cm-");
     fs.writeFileSync(path.join(ws, "alpha.txt"), "hello-alpha", "utf8");
     fs.writeFileSync(path.join(ws, "beta.txt"), "hello-beta", "utf8");
