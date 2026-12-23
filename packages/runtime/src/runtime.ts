@@ -49,7 +49,18 @@ import {
   SandboxBackendRouter,
   type YokerunSandboxBackend,
 } from "./sandbox-router.ts";
+import { ChatGptAuthManager } from "./chatgpt-auth.ts";
+import { getWorkspaceDiff, revertWorkspaceFile, type WorkspaceDiffResult } from "./diff.ts";
+import { runLifecycleHooks, type HookExecutionResult } from "./hooks.ts";
 import { runWorkspaceReviewer, runWorkspaceVerification } from "./verifier.ts";
+import {
+  applyYokerunWorktree,
+  createIsolatedWorktree,
+  diffYokerunWorktree,
+  listYokerunWorktrees,
+  removeYokerunWorktree,
+  type WorktreeInfo,
+} from "./worktree.ts";
 
 export const LOCAL_TENANT_ID = "local";
 
@@ -117,6 +128,7 @@ export class YokerunRuntime {
   readonly checkpointManager: SessionCheckpointManager;
   readonly provider: ProviderAdapter;
   readonly sandboxRouter: SandboxBackendRouter;
+  readonly chatgptAuth: ChatGptAuthManager;
 
   private mockMode: boolean;
   private mcpBootstrapped = false;
@@ -132,6 +144,7 @@ export class YokerunRuntime {
     this.eventBus = new InProcessEventBus();
     this.checkpointManager = new SessionCheckpointManager(this.stateStore);
     this.sandboxRouter = new SandboxBackendRouter();
+    this.chatgptAuth = new ChatGptAuthManager();
     this.contextManager = new LayeredContextManager({
       workspaceRoot: this.workspaceRoot,
     });
@@ -288,7 +301,13 @@ export class YokerunRuntime {
       onReasoningDelta: (_tenantId, _sessionId, _messageId, delta) => {
         opts?.onReasoningDelta?.(delta);
       },
-      onRunVerification: async () => runWorkspaceVerification(this.workspaceRoot),
+      onRunVerification: async () => {
+        const pre = runLifecycleHooks(this.config.hooks, "PreVerify", this.workspaceRoot);
+        if (pre.blocked) {
+          return { passed: false, signature: "pre-verify-hook-blocked", condensedError: pre.blockReason ?? "Blocked by PreVerify hook", results: [] };
+        }
+        return runWorkspaceVerification(this.workspaceRoot);
+      },
       onRunReviewer: async () => runWorkspaceReviewer(this.workspaceRoot),
       onCreateCheckpoint: async (state, message, automatic) => {
         return this.createGitCheckpoint(state.sessionId, message, automatic);
@@ -296,7 +315,15 @@ export class YokerunRuntime {
     };
   }
 
-  verifyWorkspace(commands?: string[]): { verification: VerificationResult; review: ReviewerResult } {
+  verifyWorkspace(commands?: string[]): { verification: VerificationResult; review: ReviewerResult; hookResults?: HookExecutionResult[] } {
+    const pre = runLifecycleHooks(this.config.hooks, "PreVerify", this.workspaceRoot);
+    if (pre.blocked) {
+      return {
+        verification: { passed: false, signature: "pre-verify-hook-blocked", condensedError: pre.blockReason ?? "Blocked by PreVerify hook", results: [] },
+        review: { verdict: "pass", issues: [], tamperingDetected: false },
+        hookResults: pre.results,
+      };
+    }
     const verification = runWorkspaceVerification(this.workspaceRoot, { commands });
     const review = runWorkspaceReviewer(this.workspaceRoot);
     return { verification, review };
@@ -556,6 +583,13 @@ export class YokerunRuntime {
           .join("")
       : "";
 
+    runLifecycleHooks(this.config.hooks, "OnComplete", this.workspaceRoot, {
+      runId,
+      sessionId: session.id,
+      phase: state.phase,
+      cost: state.cost,
+    });
+
     return {
       runId,
       sessionId: session.id,
@@ -641,6 +675,34 @@ export class YokerunRuntime {
       k: opts?.k ?? 2,
       filePath: opts?.filePath,
     });
+  }
+
+  getDiff(filePath?: string): WorkspaceDiffResult {
+    return getWorkspaceDiff(this.workspaceRoot, filePath);
+  }
+
+  revertFile(filePath: string) {
+    return revertWorkspaceFile(this.workspaceRoot, filePath);
+  }
+
+  createWorktree(label?: string): WorktreeInfo {
+    return createIsolatedWorktree(this.workspaceRoot, label);
+  }
+
+  listWorktrees(): WorktreeInfo[] {
+    return listYokerunWorktrees(this.workspaceRoot);
+  }
+
+  diffWorktree(worktreeId: string): string {
+    return diffYokerunWorktree(this.workspaceRoot, worktreeId);
+  }
+
+  applyWorktree(worktreeId: string) {
+    return applyYokerunWorktree(this.workspaceRoot, worktreeId);
+  }
+
+  removeWorktree(worktreeId: string): boolean {
+    return removeYokerunWorktree(this.workspaceRoot, worktreeId);
   }
 
   async dispose(): Promise<void> {

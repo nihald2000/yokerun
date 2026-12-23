@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import type { ConfirmationPolicy, RunMode } from "@yokerun/sdk";
 import type { Endpoint, ModelProfile } from "@yokerun/core";
+import { CHATGPT_AUTH_DEFAULTS, ChatGptAuthManager } from "./chatgpt-auth.ts";
+import type { LifecycleHooksConfig } from "./hooks.ts";
 import type { YokerunSandboxBackend } from "./sandbox-router.ts";
 
 export interface McpServerEntry {
@@ -30,6 +32,7 @@ export interface YokerunConfig {
     }
   >;
   mcpServers?: Record<string, McpServerEntry>;
+  hooks?: LifecycleHooksConfig;
 }
 
 export const DEFAULT_YOKERUN_CONFIG: YokerunConfig = {
@@ -106,6 +109,7 @@ export function initWorkspaceConfig(workspaceRoot: string, force = false): { pat
     budgetUsd: 5,
     providers: {},
     mcpServers: {},
+    hooks: {},
   };
   fs.writeFileSync(cfgPath, JSON.stringify(starter, null, 2) + "\n", "utf8");
   return { path: cfgPath, created: true };
@@ -113,6 +117,8 @@ export function initWorkspaceConfig(workspaceRoot: string, force = false): { pat
 
 export function detectDefaultModelFromEnv(): string {
   if (process.env.YOKERUN_MODEL?.trim()) return process.env.YOKERUN_MODEL.trim();
+  const activeChatGpt = new ChatGptAuthManager().getActiveProfile();
+  if (activeChatGpt?.sharing) return "chatgpt/gpt-5";
   if (process.env.ANTHROPIC_API_KEY?.trim()) return "anthropic/claude-sonnet-4-5";
   if (process.env.OPENAI_API_KEY?.trim()) return "openai/gpt-4.1";
   if (process.env.GEMINI_API_KEY?.trim()) return "google/gemini-2.5-pro";
@@ -121,8 +127,19 @@ export function detectDefaultModelFromEnv(): string {
   return "mock/demo";
 }
 
-export function detectConfiguredProviders(): Array<{ provider: string; envVar: string; configured: boolean }> {
+export function detectConfiguredProviders(): Array<{ provider: string; envVar: string; configured: boolean; detail?: string }> {
+  const activeChatGpt = new ChatGptAuthManager().getActiveProfile();
   return [
+    {
+      provider: "chatgpt",
+      envVar: "yoke auth login",
+      configured: Boolean(activeChatGpt?.sharing),
+      detail: activeChatGpt
+        ? activeChatGpt.sharing
+          ? `Using ChatGPT plan (${activeChatGpt.email ?? activeChatGpt.id})`
+          : `Signed in (${activeChatGpt.email ?? activeChatGpt.id}), plan usage disabled`
+        : undefined,
+    },
     { provider: "openai", envVar: "OPENAI_API_KEY", configured: Boolean(process.env.OPENAI_API_KEY?.trim()) },
     { provider: "anthropic", envVar: "ANTHROPIC_API_KEY", configured: Boolean(process.env.ANTHROPIC_API_KEY?.trim()) },
     { provider: "google", envVar: "GEMINI_API_KEY", configured: Boolean(process.env.GEMINI_API_KEY?.trim()) },
@@ -132,11 +149,21 @@ export function detectConfiguredProviders(): Array<{ provider: string; envVar: s
   ];
 }
 
-export function createEnvEndpointResolver(config: YokerunConfig) {
+export function createEnvEndpointResolver(config: YokerunConfig, chatgptAuth?: ChatGptAuthManager) {
+  const authMgr = chatgptAuth ?? new ChatGptAuthManager();
   return async (_profile: ModelProfile, model: string): Promise<Endpoint> => {
     const slashIdx = model.indexOf("/");
     const prefix = slashIdx !== -1 ? model.slice(0, slashIdx).toLowerCase() : "";
     const upstreamModel = slashIdx !== -1 ? model.slice(slashIdx + 1) : model;
+
+    if (prefix === "chatgpt") {
+      const { token } = await authMgr.getValidAccessToken();
+      return {
+        baseUrl: process.env.YOKERUN_SIWC_API_BASE_URL?.trim() || CHATGPT_AUTH_DEFAULTS.apiBaseUrl,
+        apiKey: token,
+        model: upstreamModel,
+      };
+    }
 
     const custom = config.providers?.[prefix];
     if (custom?.baseUrl) {

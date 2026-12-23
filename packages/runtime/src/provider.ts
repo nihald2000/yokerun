@@ -7,10 +7,12 @@ import {
   type ProviderRequestWirePayload,
   type RawProviderResponse,
 } from "@yokerun/core";
+import type { ChatGptAuthManager } from "./chatgpt-auth.ts";
 import { createEnvEndpointResolver, type YokerunConfig } from "./config.ts";
 
 export interface CliProviderOptions {
   config: YokerunConfig;
+  chatgptAuth?: ChatGptAuthManager;
   mock?: boolean;
   onCacheMetrics?: (metrics: CacheMetricsEvent) => void;
   onModelSwitch?: (fromModel: string, toModel: string, reason: string) => void;
@@ -66,7 +68,7 @@ function createMockTransport() {
 }
 
 export function createCliProviderAdapter(opts: CliProviderOptions): ProviderAdapter {
-  const httpTransport = createHttpTransport(createEnvEndpointResolver(opts.config));
+  const httpTransport = createHttpTransport(createEnvEndpointResolver(opts.config, opts.chatgptAuth));
   const mockTransport = createMockTransport();
 
   return new ModelAgnosticProviderAdapter({

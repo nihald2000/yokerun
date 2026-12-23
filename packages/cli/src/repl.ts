@@ -64,6 +64,8 @@ export async function runInteractiveRepl(
             "  /model <provider/model>  Switch active model",
             "  /compact                 Compact earlier conversation history",
             "  /verify                  Run workspace verification & tamper check",
+            "  /diff                    Show current workspace git diff",
+            "  /auth                    Show active Sign in with ChatGPT profile",
             "  /sessions                List saved local sessions",
             "  /checkpoints             List checkpoints for current session",
             "  /rewind <sha>            Rewind workspace files to checkpoint",
@@ -88,6 +90,29 @@ export async function runInteractiveRepl(
           res.compacted
             ? `Compacted session (${res.beforeCount} -> ${res.afterCount} messages)\n`
             : `${res.summary}\n`
+        );
+        continue;
+      }
+
+      if (line === "/diff") {
+        const diff = runtime.getDiff();
+        if (!diff.isGitRepo) {
+          io.stdout("Not a git repository.\n");
+        } else if (diff.files.length === 0) {
+          io.stdout("Working tree clean.\n");
+        } else {
+          for (const f of diff.files) io.stdout(`  ${f.status.padEnd(2)} ${f.path}\n`);
+          if (diff.patch) io.stdout(`\n${diff.patch.trimEnd()}\n`);
+        }
+        continue;
+      }
+
+      if (line === "/auth") {
+        const prof = runtime.chatgptAuth.getActiveProfile();
+        io.stdout(
+          prof
+            ? `ChatGPT: ${prof.email ?? prof.id} | ${prof.sharing ? "Using ChatGPT plan" : "identity-only"}\n`
+            : "Not signed in with ChatGPT. Run `yoke auth login`.\n"
         );
         continue;
       }

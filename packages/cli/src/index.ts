@@ -3,9 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RunMode } from "@yokerun/sdk";
 import {
+  CHATGPT_AUTH_DEFAULTS,
   detectConfiguredProviders,
   initWorkspaceConfig,
   locateLandlockBinary,
+  openSystemBrowser,
   YokerunRuntime,
   type YokerunSandboxBackend,
 } from "@yokerun/runtime";
@@ -31,7 +33,7 @@ export interface CliExecutionContext {
   cwd?: string;
 }
 
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -67,6 +69,9 @@ export function buildHelpText(): string {
     '  yoke run "<objective>" [options]       Run an agent task directly in this workspace',
     '  yoke -p "<objective>" [options]        Shorthand for `yoke run`',
     "  yoke chat [options]                    Start interactive multi-turn terminal REPL",
+    "  yoke auth [login|profiles|use|logout|usage|models] Sign in with ChatGPT (zero API key)",
+    "  yoke diff [--file <path>] [--revert <path>] Inspect or selectively revert workspace changes",
+    "  yoke worktree [ls|diff|apply|rm <id>]  Manage isolated git worktree runs",
     "  yoke verify [--cmd <cmd>] [--json]     Run workspace verification & test-tamper check",
     "  yoke runs [ls|show|cancel <run-id>]    Inspect or cancel saved local runs",
     "  yoke sessions [ls|show|compact|delete|checkpoints|rewind|fork <id>]",
@@ -85,6 +90,7 @@ export function buildHelpText(): string {
     "  --budget-usd <num>                     Max spend per run in USD",
     "  --max-iterations <num>                 Max agent loop iterations",
     "  --session <session-id> | -c/--continue Continue a specific or latest local session",
+    "  --worktree                             Run task in an isolated git worktree branch",
     "  --cwd <dir>                            Target workspace directory",
     "  --yes                                  Auto-approve interactive permission prompts",
     "  --strict                               Fail closed (deny) on any confirmation prompt",
@@ -173,7 +179,7 @@ export async function runYokerunCli(
           `  Binaries:  git=${report.binaries.git} docker=${report.binaries.docker} cargo=${report.binaries.cargo} yokerun-sandboxd=${report.binaries.yokerunSandboxd}`,
           ...(landlockBin ? [`  Landlock:  ${landlockBin}`] : []),
           "  Providers:",
-          ...report.providers.map((p) => `    ${p.provider.padEnd(11)} ${p.configured ? "configured" : "missing"} (${p.envVar})`),
+          ...report.providers.map((p) => `    ${p.provider.padEnd(11)} ${p.configured ? "configured" : "missing"} (${p.detail ?? p.envVar})`),
         ].join("\n");
     return { exitCode: 0, stdout: out, data: report };
   }
@@ -183,6 +189,144 @@ export async function runYokerunCli(
   const io = ctx.io ?? createProcessIO();
 
   try {
+    // `yoke auth [login|profiles|use|logout|usage|models]`
+    if (cmd === "auth") {
+      const sub = effectiveArgv[1] ?? "profiles";
+      if (sub === "login") {
+        const profile = await runtime.chatgptAuth.signIn({
+          newProfile: effectiveArgv.includes("--new-profile"),
+          profileId: getFlagValue(effectiveArgv, "--profile"),
+          noBrowser: effectiveArgv.includes("--no-browser"),
+          onAuthorizeUrl: (url) => {
+            if (!isJson) {
+              io.stderr(`Opening ChatGPT sign-in in your browser...\nIf it does not open automatically, visit:\n  ${url}\n`);
+            }
+          },
+        });
+        const summary = {
+          id: profile.id,
+          email: profile.email,
+          name: profile.name,
+          clientId: profile.clientId,
+          sharing: profile.sharing,
+          usageUrl: CHATGPT_AUTH_DEFAULTS.usageUrl,
+        };
+        const out = isJson
+          ? JSON.stringify(summary, null, 2)
+          : `Signed in with ChatGPT (${profile.email ?? profile.id}) | ${profile.sharing ? "Using ChatGPT plan" : "Identity only (plan usage not enabled)"}\nManage usage: ${CHATGPT_AUTH_DEFAULTS.usageUrl}`;
+        return { exitCode: 0, stdout: out, data: summary };
+      }
+      if (sub === "profiles" || sub === "ls" || sub === "status") {
+        const profiles = runtime.chatgptAuth.listProfiles();
+        const out = isJson
+          ? JSON.stringify({ profiles, usageUrl: CHATGPT_AUTH_DEFAULTS.usageUrl }, null, 2)
+          : profiles.length === 0
+            ? "No ChatGPT profiles saved. Run `yoke auth login` to sign in with ChatGPT."
+            : profiles
+                .map(
+                  (p) =>
+                    `${p.active ? "*" : " "} ${p.id}\t${p.email ?? "(no email)"}\t${p.sharing ? "Using ChatGPT plan" : "identity-only"}`
+                )
+                .join("\n");
+        return { exitCode: 0, stdout: out, data: { profiles } };
+      }
+      if (sub === "use") {
+        const targetId = effectiveArgv[2];
+        if (!targetId) return { exitCode: 1, stdout: "Error: profile ID required. Example: yoke auth use <id>" };
+        const profile = runtime.chatgptAuth.selectProfile(targetId);
+        const out = isJson
+          ? JSON.stringify({ activeProfileId: profile.id, email: profile.email, sharing: profile.sharing }, null, 2)
+          : `Active ChatGPT profile set to ${profile.id} (${profile.email ?? "connected"})`;
+        return { exitCode: 0, stdout: out, data: { activeProfileId: profile.id, sharing: profile.sharing } };
+      }
+      if (sub === "logout") {
+        const res = runtime.chatgptAuth.logout(effectiveArgv[2]);
+        const out = isJson
+          ? JSON.stringify(res, null, 2)
+          : res.removed
+            ? `Signed out ChatGPT profile ${res.removed} (registration preserved for reconnect).`
+            : "No active ChatGPT profile to sign out.";
+        return { exitCode: 0, stdout: out, data: res };
+      }
+      if (sub === "usage") {
+        if (!effectiveArgv.includes("--no-browser")) {
+          openSystemBrowser(CHATGPT_AUTH_DEFAULTS.usageUrl);
+        }
+        const out = isJson
+          ? JSON.stringify({ usageUrl: CHATGPT_AUTH_DEFAULTS.usageUrl }, null, 2)
+          : `Manage ChatGPT plan usage: ${CHATGPT_AUTH_DEFAULTS.usageUrl}`;
+        return { exitCode: 0, stdout: out, data: { usageUrl: CHATGPT_AUTH_DEFAULTS.usageUrl } };
+      }
+      if (sub === "models") {
+        const models = await runtime.chatgptAuth.discoverModels(getFlagValue(effectiveArgv, "--profile"));
+        const out = isJson ? JSON.stringify({ models }, null, 2) : models.map((m) => `chatgpt/${m}`).join("\n");
+        return { exitCode: 0, stdout: out, data: { models } };
+      }
+      return { exitCode: 1, stdout: `Unknown auth subcommand: "${sub}". Use login|profiles|use|logout|usage|models.` };
+    }
+
+    // `yoke diff [--file <path>] [--revert <path>]`
+    if (cmd === "diff") {
+      const revertTarget = getFlagValue(effectiveArgv, "--revert");
+      if (revertTarget) {
+        const res = runtime.revertFile(revertTarget);
+        const out = isJson
+          ? JSON.stringify({ file: revertTarget, ...res }, null, 2)
+          : `Reverted ${revertTarget} (${res.action})`;
+        return { exitCode: 0, stdout: out, data: { file: revertTarget, ...res } };
+      }
+      const fileTarget = getFlagValue(effectiveArgv, "--file");
+      const diff = runtime.getDiff(fileTarget);
+      const out = isJson
+        ? JSON.stringify(diff, null, 2)
+        : !diff.isGitRepo
+          ? "Not a git repository."
+          : diff.files.length === 0
+            ? "Working tree clean."
+            : [
+                ...diff.files.map((f) => `  ${f.status.padEnd(2)} ${f.path}`),
+                ...(diff.patch ? ["", diff.patch.trimEnd()] : []),
+              ].join("\n");
+      return { exitCode: 0, stdout: out, data: diff };
+    }
+
+    // `yoke worktree [ls|diff|apply|rm <id>]`
+    if (cmd === "worktree" || cmd === "wt") {
+      const sub = effectiveArgv[1] ?? "ls";
+      const wtId = effectiveArgv[2];
+      if (sub === "ls") {
+        const worktrees = runtime.listWorktrees();
+        const out = isJson
+          ? JSON.stringify({ worktrees }, null, 2)
+          : worktrees.length === 0
+            ? "No Yokerun worktrees active."
+            : worktrees.map((w) => `${w.id}\t${w.branch}\t${w.path}`).join("\n");
+        return { exitCode: 0, stdout: out, data: { worktrees } };
+      }
+      if (!wtId) return { exitCode: 1, stdout: "Error: worktree ID required" };
+      if (sub === "diff") {
+        const patch = runtime.diffWorktree(wtId);
+        return { exitCode: 0, stdout: isJson ? JSON.stringify({ id: wtId, patch }, null, 2) : patch || "(no diff)", data: { id: wtId, patch } };
+      }
+      if (sub === "apply") {
+        const res = runtime.applyWorktree(wtId);
+        return {
+          exitCode: 0,
+          stdout: isJson ? JSON.stringify({ id: wtId, ...res }, null, 2) : res.applied ? `Applied worktree ${wtId} (${res.bytes} bytes)` : `Worktree ${wtId} had no changes to apply.`,
+          data: { id: wtId, ...res },
+        };
+      }
+      if (sub === "rm" || sub === "remove" || sub === "delete") {
+        const removed = runtime.removeWorktree(wtId);
+        return {
+          exitCode: removed ? 0 : 1,
+          stdout: isJson ? JSON.stringify({ id: wtId, removed }, null, 2) : removed ? `Removed worktree ${wtId}` : `Worktree not found: ${wtId}`,
+          data: { id: wtId, removed },
+        };
+      }
+      return { exitCode: 1, stdout: `Unknown worktree subcommand: "${sub}". Use ls|diff|apply|rm.` };
+    }
+
     // `yoke verify [--cmd "..."]`
     if (cmd === "verify") {
       const cmds = getAllFlagValues(effectiveArgv, "--cmd");
@@ -410,8 +554,17 @@ export async function runYokerunCli(
         getFlagValue(effectiveArgv, "--session") ??
         (continueLatest ? (await runtime.getLatestSession())?.id : undefined);
 
+      const useWorktree = effectiveArgv.includes("--worktree");
+      let activeRuntime = runtime;
+      let wtInfo: { id: string; branch: string; path: string } | undefined;
+      if (useWorktree) {
+        wtInfo = runtime.createWorktree("run");
+        activeRuntime = new YokerunRuntime({ workspaceRoot: wtInfo.path, mock: isMock });
+      }
       const renderer = createEventRenderer(io, { json: isJson, showReasoning });
-      const result = await runtime.runObjective({
+      let result: Awaited<ReturnType<YokerunRuntime["runObjective"]>>;
+      try {
+        result = await activeRuntime.runObjective({
         objective,
         sessionId,
         model,
@@ -427,6 +580,11 @@ export async function runYokerunCli(
         onPermissionRequest: (req) => promptPermissionInteractive(io, req),
         onQuestion: (q) => promptQuestionInteractive(io, q),
       });
+      } finally {
+        if (activeRuntime !== runtime) {
+          await activeRuntime.dispose();
+        }
+      }
       renderer.finish(result.state, result.finalText);
 
       const summary = {
@@ -440,6 +598,7 @@ export async function runYokerunCli(
         usage: result.state.usage,
         cost: result.state.cost,
         finalText: result.finalText,
+        ...(wtInfo ? { worktree: wtInfo } : {}),
       };
       if (isJson) {
         io.stdout(JSON.stringify(summary) + "\n");

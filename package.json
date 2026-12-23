@@ -1,6 +1,6 @@
 {
   "name": "yokerun",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "description": "CLI-first, zero-server AI coding and verification agent harness",
   "license": "MIT",
   "type": "module",
@@ -20,7 +20,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test --test-timeout=120000 \"tests/**/*.test.ts\"",
-    "test:cli": "node --import tsx --test --test-timeout=60000 tests/yokerun-cli-runtime.test.ts",
+    "test:cli": "tsx --test tests/yokerun-cli-runtime.test.ts tests/yokerun-v1.3.test.ts",
     "eval": "tsx packages/cli/src/main.ts eval smoke-20",
     "sandboxd:build": "cargo build --release --manifest-path crates/yokerun-sandboxd/Cargo.toml",
     "sandboxd:test": "cargo test --manifest-path crates/yokerun-sandboxd/Cargo.toml"
