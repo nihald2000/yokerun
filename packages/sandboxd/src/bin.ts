@@ -29,10 +29,10 @@ for (const k of Object.keys(process.env)) {
 
 fs.mkdirSync("/workspace", { recursive: true });
 fs.mkdirSync("/memories", { recursive: true });
-fs.mkdirSync("/tmp/oh", { recursive: true });
+fs.mkdirSync("/tmp/yokerun", { recursive: true });
 fs.mkdirSync("/oh/.shadow-git", { recursive: true });
 if (process.platform === "linux" && process.getuid?.() === 0) {
-  for (const directory of ["/workspace", "/workspace/.oh-home", "/tmp/oh"]) {
+  for (const directory of ["/workspace", "/workspace/.yokerun-home", "/tmp/yokerun"]) {
     fs.mkdirSync(directory, { recursive: true });
     fs.chownSync(directory, 1000, 1000);
     fs.chmodSync(directory, 0o700);
@@ -46,8 +46,8 @@ const daemon = new SandboxDaemon({
   policy,
   workspacePath: "/workspace",
   memoriesPath: "/memories",
-  tmpPath: "/tmp/oh",
-  homePath: "/workspace/.oh-home",
+  tmpPath: "/tmp/yokerun",
+  homePath: "/workspace/.yokerun-home",
   shadowGitDir: "/oh/.shadow-git",
   runAs: process.platform === "linux" && process.getuid?.() === 0 ? { uid: 1000, gid: 1000 } : undefined,
 });

@@ -5,7 +5,9 @@ import type { RunMode } from "@yokerun/sdk";
 import {
   detectConfiguredProviders,
   initWorkspaceConfig,
+  locateLandlockBinary,
   YokerunRuntime,
+  type YokerunSandboxBackend,
 } from "@yokerun/runtime";
 import { runAcpStdioServer } from "./acp.ts";
 import {
@@ -29,12 +31,22 @@ export interface CliExecutionContext {
   cwd?: string;
 }
 
-const VERSION = "1.0.0";
+const VERSION = "1.2.0";
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
   if (idx === -1 || idx + 1 >= args.length) return undefined;
   return args[idx + 1];
+}
+
+function getAllFlagValues(args: string[], flag: string): string[] {
+  const values: string[] = [];
+  for (let i = 0; i < args.length - 1; i++) {
+    if (args[i] === flag && args[i + 1]) {
+      values.push(args[i + 1]!);
+    }
+  }
+  return values;
 }
 
 function hasBinary(cmd: string): boolean {
@@ -53,24 +65,26 @@ export function buildHelpText(): string {
     "",
     "Usage:",
     '  yoke run "<objective>" [options]       Run an agent task directly in this workspace',
+    '  yoke -p "<objective>" [options]        Shorthand for `yoke run`',
     "  yoke chat [options]                    Start interactive multi-turn terminal REPL",
+    "  yoke verify [--cmd <cmd>] [--json]     Run workspace verification & test-tamper check",
     "  yoke runs [ls|show|cancel <run-id>]    Inspect or cancel saved local runs",
-    "  yoke sessions [ls|show|delete|checkpoints|rewind|fork <id>]",
+    "  yoke sessions [ls|show|compact|delete|checkpoints|rewind|fork <id>]",
     "  yoke sandbox [ls|exec|destroy]         Inspect or manage active sandboxes",
     "  yoke model probe <provider/model>      Probe model wire format & capabilities",
     "  yoke skills [ls]                       List loaded workspace & global skills",
-    "  yoke eval [smoke-20|long-horizon|model-compat] [--k <n>] [--judge]",
+    "  yoke eval [smoke-20|long-horizon|model-compat|--live] [--file <jsonl>] [--k <n>]",
     "  yoke config [init|show]                Initialize or view .yokerun/config.json",
-    "  yoke doctor                            Check local toolchain & provider keys",
-    "  yoke acp                               Start stdio JSON-RPC 2.0 ACP mode for editors",
+    "  yoke doctor                            Check local toolchain, Landlock binary & API keys",
+    "  yoke acp                               Start stdio JSON-RPC 2.0 ACP v1 mode for editors",
     "",
     "Common flags for `yoke run` / `yoke chat`:",
     "  --mode chat|task|long_task|ask         Execution mode (default: task)",
     "  --model <provider/model>               Model ID (e.g. anthropic/claude-sonnet-4-5, mock/demo)",
-    "  --sandbox local|srt-local|docker|modal Sandbox isolation backend (default: local)",
+    "  --sandbox local|landlock|srt-local|docker|modal",
     "  --budget-usd <num>                     Max spend per run in USD",
     "  --max-iterations <num>                 Max agent loop iterations",
-    "  --session <session-id>                 Continue an existing local session",
+    "  --session <session-id> | -c/--continue Continue a specific or latest local session",
     "  --cwd <dir>                            Target workspace directory",
     "  --yes                                  Auto-approve interactive permission prompts",
     "  --strict                               Fail closed (deny) on any confirmation prompt",
@@ -83,19 +97,18 @@ export async function runYokerunCli(
   argv: string[],
   ctx: CliExecutionContext = {}
 ): Promise<CliResult> {
-  const isJson = argv.includes("--json");
-  const isMock = argv.includes("--mock");
-  const autoApprove = argv.includes("--yes") || argv.includes("-y");
-  const strict = argv.includes("--strict");
-  const showReasoning = argv.includes("--reasoning");
-  const cwdFlag = getFlagValue(argv, "--cwd");
-  const workspaceRoot = path.resolve(cwdFlag ?? ctx.cwd ?? process.cwd());
-
-  // Support shorthand `yoke -p "<prompt>"` (Codex/Claude/Gemini CLI ergonomics)
   const effectiveArgv =
     argv[0] === "-p" || argv[0] === "--prompt"
       ? ["run", ...argv.slice(1)]
       : argv;
+  const isJson = effectiveArgv.includes("--json");
+  const isMock = effectiveArgv.includes("--mock");
+  const autoApprove = effectiveArgv.includes("--yes") || effectiveArgv.includes("-y");
+  const strict = effectiveArgv.includes("--strict");
+  const showReasoning = effectiveArgv.includes("--reasoning");
+  const cwdFlag = getFlagValue(effectiveArgv, "--cwd");
+  const workspaceRoot = path.resolve(cwdFlag ?? ctx.cwd ?? process.cwd());
+
   const cmd = effectiveArgv[0] ?? "help";
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
@@ -111,7 +124,7 @@ export async function runYokerunCli(
   if (cmd === "config") {
     const sub = effectiveArgv[1] ?? "show";
     if (sub === "init") {
-      const res = initWorkspaceConfig(workspaceRoot, argv.includes("--force"));
+      const res = initWorkspaceConfig(workspaceRoot, effectiveArgv.includes("--force"));
       const out = isJson
         ? JSON.stringify(res, null, 2)
         : res.created
@@ -134,6 +147,7 @@ export async function runYokerunCli(
 
   // `yoke doctor`
   if (cmd === "doctor") {
+    const landlockBin = locateLandlockBinary();
     const report = {
       version: VERSION,
       node: process.version,
@@ -144,7 +158,8 @@ export async function runYokerunCli(
         git: hasBinary("git"),
         docker: hasBinary("docker"),
         cargo: hasBinary("cargo"),
-        yokerunSandboxd: hasBinary("yokerun-sandboxd"),
+        yokerunSandboxd: Boolean(landlockBin) || hasBinary("yokerun-sandboxd"),
+        landlockPath: landlockBin,
       },
       providers: detectConfiguredProviders(),
     };
@@ -156,6 +171,7 @@ export async function runYokerunCli(
           `  Workspace: ${report.workspaceRoot}`,
           `  Config:    ${report.configPresent ? "found (.yokerun/config.json)" : "not initialized (run `yoke config init`)"}`,
           `  Binaries:  git=${report.binaries.git} docker=${report.binaries.docker} cargo=${report.binaries.cargo} yokerun-sandboxd=${report.binaries.yokerunSandboxd}`,
+          ...(landlockBin ? [`  Landlock:  ${landlockBin}`] : []),
           "  Providers:",
           ...report.providers.map((p) => `    ${p.provider.padEnd(11)} ${p.configured ? "configured" : "missing"} (${p.envVar})`),
         ].join("\n");
@@ -167,6 +183,23 @@ export async function runYokerunCli(
   const io = ctx.io ?? createProcessIO();
 
   try {
+    // `yoke verify [--cmd "..."]`
+    if (cmd === "verify") {
+      const cmds = getAllFlagValues(effectiveArgv, "--cmd");
+      const res = runtime.verifyWorkspace(cmds.length > 0 ? cmds : undefined);
+      const passed = res.verification.passed && !res.review.tamperingDetected;
+      const out = isJson
+        ? JSON.stringify({ passed, ...res }, null, 2)
+        : [
+            `Verification: ${res.verification.passed ? "PASS" : "FAIL"} (${res.verification.results.length} check(s))`,
+            ...res.verification.results.map(
+              (r) => `  [${r.passed ? "ok" : "FAIL"}] ${r.name}: ${r.command} (${r.durationMs ?? 0}ms)`
+            ),
+            `Tamper Guard: ${res.review.tamperingDetected ? `TAMPERING DETECTED (${res.review.issues.join("; ")})` : "CLEAN"}`,
+          ].join("\n");
+      return { exitCode: passed ? 0 : 1, stdout: out, data: { passed, ...res } };
+    }
+
     // `yoke model probe <id>`
     if (cmd === "model") {
       const sub = effectiveArgv[1] ?? "probe";
@@ -182,19 +215,33 @@ export async function runYokerunCli(
               `  outputParam:        ${profile.outputParam}`,
               `  toolCalling:        ${profile.toolCalling}`,
               `  streamingToolCalls: ${profile.streamingToolCalls}`,
+              `  promptCaching:      ${profile.promptCaching}`,
             ].join("\n");
         return { exitCode: 0, stdout: out, data: profile };
       }
     }
 
-    // `yoke eval [suite]`
+    // `yoke eval [--live] [--file <jsonl>] [suite]`
     if (cmd === "eval") {
+      const kStr = getFlagValue(effectiveArgv, "--k");
+      const k = kStr ? Number.parseInt(kStr, 10) : 2;
+      const filePath = getFlagValue(effectiveArgv, "--file");
+      const isLive = effectiveArgv.includes("--live") || Boolean(filePath);
+
+      if (isLive) {
+        const model = getFlagValue(effectiveArgv, "--model") ?? (isMock ? "mock/demo" : runtime.config.model);
+        const report = await runtime.runLiveEval({ model, k, filePath });
+        return {
+          exitCode: report.passHatKRate > 0 ? 0 : 1,
+          stdout: JSON.stringify(report, null, 2),
+          data: report,
+        };
+      }
+
       const suiteArg = effectiveArgv[1];
       const suiteName =
         suiteArg === "long-horizon" || suiteArg === "model-compat" ? suiteArg : "smoke-20";
-      const kStr = getFlagValue(argv, "--k");
-      const k = kStr ? Number.parseInt(kStr, 10) : 3;
-      const enableLlmJudge = argv.includes("--judge");
+      const enableLlmJudge = effectiveArgv.includes("--judge");
       const report = await runtime.runEval(suiteName, { k, enableLlmJudge });
       return {
         exitCode: report.passHatKRate > 0 ? 0 : 1,
@@ -238,7 +285,7 @@ export async function runYokerunCli(
       return { exitCode: 0, stdout: out, data: { runs } };
     }
 
-    // `yoke sessions [ls|show|delete|checkpoints|rewind|fork <id>]`
+    // `yoke sessions [ls|show|compact|delete|checkpoints|rewind|fork <id>]`
     if (cmd === "sessions" || cmd === "session") {
       const sub = effectiveArgv[1] ?? "ls";
       const sessionId = effectiveArgv[2];
@@ -260,6 +307,10 @@ export async function runYokerunCli(
         const messages = await runtime.getMessages(sessionId);
         return { exitCode: 0, stdout: JSON.stringify({ session, messages }, null, 2), data: { session, messages } };
       }
+      if (sub === "compact") {
+        const res = await runtime.compactSession(sessionId);
+        return { exitCode: 0, stdout: JSON.stringify(res, null, 2), data: res };
+      }
       if (sub === "delete") {
         await runtime.deleteSession(sessionId);
         return { exitCode: 0, stdout: JSON.stringify({ deleted: sessionId }), data: { deleted: sessionId } };
@@ -269,18 +320,18 @@ export async function runYokerunCli(
         return { exitCode: 0, stdout: JSON.stringify({ checkpoints }, null, 2), data: { checkpoints } };
       }
       if (sub === "rewind") {
-        const cp = getFlagValue(argv, "--checkpoint") ?? effectiveArgv[3];
+        const cp = getFlagValue(effectiveArgv, "--checkpoint") ?? effectiveArgv[3];
         if (!cp) return { exitCode: 1, stdout: "Error: --checkpoint <sha> required" };
         const res = await runtime.rewindSession(sessionId, cp, {
-          files: !argv.includes("--no-files"),
-          conversation: argv.includes("--conversation"),
+          files: !effectiveArgv.includes("--no-files"),
+          conversation: effectiveArgv.includes("--conversation"),
         });
         return { exitCode: 0, stdout: JSON.stringify(res, null, 2), data: res };
       }
       if (sub === "fork") {
         const res = await runtime.forkSession(sessionId, {
-          checkpoint: getFlagValue(argv, "--checkpoint"),
-          atMessageId: getFlagValue(argv, "--at-message"),
+          checkpoint: getFlagValue(effectiveArgv, "--checkpoint"),
+          atMessageId: getFlagValue(effectiveArgv, "--at-message"),
         });
         return { exitCode: 0, stdout: JSON.stringify(res, null, 2), data: res };
       }
@@ -294,7 +345,7 @@ export async function runYokerunCli(
         return { exitCode: 0, stdout: JSON.stringify({ sandboxes }, null, 2), data: { sandboxes } };
       }
       if (sub === "exec" && effectiveArgv[2]) {
-        const command = getFlagValue(argv, "--cmd") ?? "pwd";
+        const command = getFlagValue(effectiveArgv, "--cmd") ?? "pwd";
         const res = await runtime.execInSandbox(effectiveArgv[2], command);
         return { exitCode: res.status === 200 ? 0 : 1, stdout: JSON.stringify(res.body, null, 2), data: res.body };
       }
@@ -313,8 +364,8 @@ export async function runYokerunCli(
     // `yoke chat`
     if (cmd === "chat") {
       const code = await runInteractiveRepl(runtime, io, {
-        sessionId: getFlagValue(argv, "--session"),
-        model: getFlagValue(argv, "--model"),
+        sessionId: getFlagValue(effectiveArgv, "--session"),
+        model: getFlagValue(effectiveArgv, "--model"),
         autoApprove,
         strict,
         showReasoning,
@@ -348,11 +399,12 @@ export async function runYokerunCli(
         return { exitCode: 1, stdout: 'Error: objective required. Example: yoke run "Fix failing tests"' };
       }
 
-      const mode = (getFlagValue(argv, "--mode") as RunMode | undefined) ?? runtime.config.mode;
-      const model = getFlagValue(argv, "--model") ?? (isMock ? "mock/demo" : runtime.config.model);
-      const sandbox = (getFlagValue(argv, "--sandbox") as "local" | "srt-local" | "docker" | "modal" | undefined) ?? runtime.config.sandbox;
-      const budgetStr = getFlagValue(argv, "--budget-usd");
-      const iterStr = getFlagValue(argv, "--max-iterations");
+      const mode = (getFlagValue(effectiveArgv, "--mode") as RunMode | undefined) ?? runtime.config.mode;
+      const model = getFlagValue(effectiveArgv, "--model") ?? (isMock ? "mock/demo" : runtime.config.model);
+      const sandbox =
+        (getFlagValue(effectiveArgv, "--sandbox") as YokerunSandboxBackend | undefined) ?? runtime.config.sandbox;
+      const budgetStr = getFlagValue(effectiveArgv, "--budget-usd");
+      const iterStr = getFlagValue(effectiveArgv, "--max-iterations");
       const continueLatest = effectiveArgv.includes("--continue") || effectiveArgv.includes("-c");
       const sessionId =
         getFlagValue(effectiveArgv, "--session") ??

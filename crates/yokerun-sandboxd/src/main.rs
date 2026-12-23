@@ -5,7 +5,7 @@
 //!   YOKERUN_SESSION_KEY               required, at least 16 characters; sent by clients as `X-Session-Key`
 //!   YOKERUN_WORKSPACE_ROOT            default /workspace; must exist
 //!   YOKERUN_SANDBOXD_HOST / PORT      default 127.0.0.1 / 8080 (PORT=0 picks a free port)
-//!   YOKERUN_SANDBOXD_TMP              private tmp directory, default /tmp/oh
+//!   YOKERUN_SANDBOXD_TMP              private tmp directory, default /tmp/yokerun
 //!   YOKERUN_SANDBOXD_RUN_AS           "uid:gid" to run commands as, for example 1000:1000
 //!   YOKERUN_SANDBOXD_EXTRA_READ_ONLY  colon-separated extra read-only paths (toolchains and the like)
 //!   YOKERUN_SANDBOXD_MAX_CONCURRENT   default 8
@@ -53,7 +53,7 @@ fn main() -> ExitCode {
         },
         Err(_) => None,
     };
-    let tmp = PathBuf::from(std::env::var("YOKERUN_SANDBOXD_TMP").unwrap_or_else(|_| "/tmp/oh".into()));
+    let tmp = PathBuf::from(std::env::var("YOKERUN_SANDBOXD_TMP").unwrap_or_else(|_| "/tmp/yokerun".into()));
     if let Err(err) = std::fs::create_dir_all(&tmp) {
         return fail(format!("cannot create {}: {err}", tmp.display()));
     }

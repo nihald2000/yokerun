@@ -114,7 +114,7 @@ export class PinnedModalSandboxProvider implements SandboxProvider {
       sessionKey: "",
       workspacePath: String(init.body.workspacePath),
       memoriesPath: `/workspaces/${handleId}/memories`,
-      tmpPath: `/tmp/oh/${handleId}`,
+      tmpPath: `/tmp/yokerun/${handleId}`,
       shadowGitDir: `/workspaces/${handleId}/.shadow-git`,
       status: "running",
       ports,

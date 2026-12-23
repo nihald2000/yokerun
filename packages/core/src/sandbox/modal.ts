@@ -172,7 +172,7 @@ export class ModalSandboxProvider implements SandboxProvider {
       additionalAllowedDomains: SETUP_DOMAINS,
       workspacePath: "/workspace",
       memoriesPath: "/memories",
-      tmpPath: "/tmp/oh",
+      tmpPath: "/tmp/yokerun",
     });
 
     const setupHandleId = `setup-${crypto.randomBytes(4).toString("hex")}`;
@@ -264,7 +264,7 @@ export class ModalSandboxProvider implements SandboxProvider {
       additionalAllowedDomains: effectiveDomains,
       workspacePath: "/workspace",
       memoriesPath: "/memories",
-      tmpPath: "/tmp/oh",
+      tmpPath: "/tmp/yokerun",
     });
     const timeoutMs = Math.min(this.cfg.timeoutMs, DAY);
     const cpu = spec.limits?.cpuCores ?? this.cfg.cpu;
@@ -357,7 +357,7 @@ export class ModalSandboxProvider implements SandboxProvider {
       sessionKey: "", // never expose plaintext sessionKey on SandboxHandle
       workspacePath: "/workspace",
       memoriesPath: "/memories",
-      tmpPath: "/tmp/oh",
+      tmpPath: "/tmp/yokerun",
       shadowGitDir: "/oh/.shadow-git",
       status: "running",
       ports: tunnels,

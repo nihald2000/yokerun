@@ -79,13 +79,13 @@ export async function materializeWorkspace(
   if (kind === "empty") return;
   if (kind === "local" && localPath) {
     const tarball = ws.prepackedTar ?? (await packLocal(localPath));
-    await sb.writeBytes("/tmp/oh/src.tar.gz", tarball);
+    await sb.writeBytes("/tmp/yokerun/src.tar.gz", tarball);
   } else if (kind === "git") {
     if (!fetchGitTarball) {
       throw new Error("fetchGitTarball broker is required for git workspace sources");
     }
     const tarball = await fetchGitTarball(ws.url ?? ws.gitUrl, ws.ref ?? "HEAD");
-    await sb.writeBytes("/tmp/oh/src.tar.gz", tarball);
+    await sb.writeBytes("/tmp/yokerun/src.tar.gz", tarball);
     strip = 1;
   } else {
     throw new Error(`unsupported workspace source ${String(kind)}`);
@@ -95,7 +95,7 @@ export async function materializeWorkspace(
     [
       "bash",
       "-lc",
-      `set -o pipefail; tar -xzf /tmp/oh/src.tar.gz -C /workspace --no-same-owner --strip-components=${strip}`,
+      `set -o pipefail; tar -xzf /tmp/yokerun/src.tar.gz -C /workspace --no-same-owner --strip-components=${strip}`,
     ],
     { timeoutMs: 600_000 }
   );

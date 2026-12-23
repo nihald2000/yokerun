@@ -3,11 +3,20 @@ import os from "node:os";
 import path from "node:path";
 import type { ConfirmationPolicy, RunMode } from "@yokerun/sdk";
 import type { Endpoint, ModelProfile } from "@yokerun/core";
+import type { YokerunSandboxBackend } from "./sandbox-router.ts";
+
+export interface McpServerEntry {
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+}
 
 export interface YokerunConfig {
   model: string;
   mode: RunMode;
-  sandbox: "local" | "srt-local" | "docker" | "modal";
+  sandbox: YokerunSandboxBackend;
   confirmationPolicy: ConfirmationPolicy;
   budgetUsd?: number;
   maxIterations?: number;
@@ -20,15 +29,7 @@ export interface YokerunConfig {
       apiKeyEnv?: string;
     }
   >;
-  mcpServers?: Record<
-    string,
-    {
-      command?: string;
-      args?: string[];
-      url?: string;
-      env?: Record<string, string>;
-    }
-  >;
+  mcpServers?: Record<string, McpServerEntry>;
 }
 
 export const DEFAULT_YOKERUN_CONFIG: YokerunConfig = {
@@ -66,7 +67,7 @@ export function loadYokerunConfig(workspaceRoot: string, overrides?: Partial<Yok
   if (process.env.YOKERUN_MODEL?.trim()) envCfg.model = process.env.YOKERUN_MODEL.trim();
   if (process.env.YOKERUN_SANDBOX?.trim()) {
     const sb = process.env.YOKERUN_SANDBOX.trim();
-    if (sb === "local" || sb === "srt-local" || sb === "docker" || sb === "modal") {
+    if (sb === "local" || sb === "landlock" || sb === "srt-local" || sb === "docker" || sb === "modal") {
       envCfg.sandbox = sb;
     }
   }
@@ -137,14 +138,12 @@ export function createEnvEndpointResolver(config: YokerunConfig) {
     const prefix = slashIdx !== -1 ? model.slice(0, slashIdx).toLowerCase() : "";
     const upstreamModel = slashIdx !== -1 ? model.slice(slashIdx + 1) : model;
 
-    // Check explicit config.providers override first
     const custom = config.providers?.[prefix];
     if (custom?.baseUrl) {
       const apiKey = custom.apiKeyEnv ? process.env[custom.apiKeyEnv]?.trim() : undefined;
       return { baseUrl: custom.baseUrl, apiKey, model: upstreamModel };
     }
 
-    // Global custom OpenAI-compatible override
     if (process.env.YOKERUN_BASE_URL?.trim()) {
       return {
         baseUrl: process.env.YOKERUN_BASE_URL.trim(),
@@ -185,7 +184,6 @@ export function createEnvEndpointResolver(config: YokerunConfig) {
       };
     }
 
-    // Default OpenAI endpoint
     return {
       baseUrl: process.env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1",
       apiKey: process.env.OPENAI_API_KEY?.trim(),

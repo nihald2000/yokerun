@@ -49,8 +49,8 @@ function sessionOwner(base: string, sandboxId: string): Owner {
 function prepareSessionDirs(root: string, base: string, tmpPath: string, owner: Owner): void {
   fs.mkdirSync(root, { recursive: true });
   fs.chmodSync(root, 0o711);
-  fs.mkdirSync("/tmp/oh", { recursive: true });
-  fs.chmodSync("/tmp/oh", 0o711);
+  fs.mkdirSync("/tmp/yokerun", { recursive: true });
+  fs.chmodSync("/tmp/yokerun", 0o711);
   fs.mkdirSync(base, { recursive: true, mode: 0o711 });
   fs.chmodSync(base, 0o711);
   for (const dir of [path.join(base, "workspace"), path.join(base, "home"), tmpPath]) {
@@ -194,7 +194,7 @@ export function createSandboxHubServer(options: SandboxHubOptions = {}): Sandbox
     if (existing) return existing;
     const base = path.join(root, sandboxId);
     const workspacePath = path.join(base, "workspace");
-    const tmpPath = path.join("/tmp/oh", sandboxId);
+    const tmpPath = path.join("/tmp/yokerun", sandboxId);
     const homePath = path.join(base, "home");
     const owner = perSessionUid ? sessionOwner(base, sandboxId) : undefined;
     if (owner) {

@@ -1,5 +1,5 @@
 import readline from "node:readline";
-import type { YokerunRuntime } from "@yokerun/runtime";
+import type { McpServerEntry, YokerunRuntime } from "@yokerun/runtime";
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -47,12 +47,13 @@ export async function runAcpStdioServer(
           id,
           result: {
             protocolVersion: 1,
-            agentInfo: { name: "yokerun", version: "1.0.0" },
+            agentInfo: { name: "yokerun", version: "1.2.0" },
             agentCapabilities: {
               loadSession: true,
+              mcpCapabilities: { http: true, stdio: true },
               streaming: true,
               checkpoints: true,
-              sandboxes: ["local", "srt-local", "docker", "modal"],
+              sandboxes: ["local", "landlock", "srt-local", "docker", "modal"],
             },
           },
         });
@@ -65,7 +66,23 @@ export async function runAcpStdioServer(
           title: typeof params.title === "string" ? params.title : "ACP Session",
           model: typeof params.model === "string" ? params.model : opts?.mock ? "mock/demo" : undefined,
         });
-        send({ id, result: { sessionId: session.id, model: session.model } });
+
+        // ACP v1 MCP server passthrough from editor
+        const mcpStatus: Array<{ name: string; connected: boolean; error?: string }> = [];
+        const rawServers = params.mcpServers;
+        if (Array.isArray(rawServers)) {
+          for (const srv of rawServers) {
+            if (srv && typeof srv === "object" && typeof (srv as any).name === "string") {
+              mcpStatus.push(await runtime.connectMcpServer((srv as any).name, srv as McpServerEntry));
+            }
+          }
+        } else if (rawServers && typeof rawServers === "object") {
+          for (const [name, cfg] of Object.entries(rawServers as Record<string, McpServerEntry>)) {
+            mcpStatus.push(await runtime.connectMcpServer(name, cfg));
+          }
+        }
+
+        send({ id, result: { sessionId: session.id, model: session.model, mcpServers: mcpStatus } });
         continue;
       }
 
@@ -104,7 +121,6 @@ export async function runAcpStdioServer(
           continue;
         }
 
-        // Resolve/create session BEFORE streaming deltas so session/update never has an empty sessionId.
         const requestedSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
         const session = requestedSessionId
           ? (await runtime.getSession(requestedSessionId)) ??

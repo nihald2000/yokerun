@@ -5,7 +5,6 @@ import type {
   CheckpointInfo,
   ConfirmationPolicy,
   Message,
-  YokerunEvent,
   PermissionReply,
   PermissionRequest,
   RunMode,
@@ -13,16 +12,15 @@ import type {
   RunRecord,
   RunStatus,
   Session,
+  YokerunEvent,
 } from "@yokerun/sdk";
 import {
   applyPermissionDecisionToState,
   applyQuestionAnswerToState,
   compileSandboxPolicy,
   createInitialRunState,
-  getActiveSandboxDaemon,
   InProcessEventBus,
   LayeredContextManager,
-  LocalSandboxProvider,
   LocalStateStore,
   probeModelCapabilities,
   RiskPolicyGate,
@@ -34,15 +32,24 @@ import {
   type EventEnvelope,
   type PendingQuestion,
   type ProviderAdapter,
+  type ReviewerResult,
   type RunState,
-  type SandboxHandle,
+  type ToolExecutionResult,
+  type VerificationResult,
 } from "@yokerun/core";
 import {
   loadYokerunConfig,
   resolveDataDir,
+  type McpServerEntry,
   type YokerunConfig,
 } from "./config.ts";
+import { runLiveEvalSuite, type LiveEvalReport } from "./eval-runner.ts";
 import { createCliProviderAdapter } from "./provider.ts";
+import {
+  SandboxBackendRouter,
+  type YokerunSandboxBackend,
+} from "./sandbox-router.ts";
+import { runWorkspaceReviewer, runWorkspaceVerification } from "./verifier.ts";
 
 export const LOCAL_TENANT_ID = "local";
 
@@ -59,7 +66,7 @@ export interface RunObjectiveOptions {
   sessionId?: string;
   model?: string;
   mode?: RunMode;
-  sandbox?: "local" | "srt-local" | "docker" | "modal";
+  sandbox?: YokerunSandboxBackend;
   budgetUsd?: number;
   maxIterations?: number;
   confirmationPolicy?: ConfirmationPolicy;
@@ -93,9 +100,10 @@ function phaseToRunStatus(phase: RunPhase): RunStatus {
 
 /**
  * Headless, zero-server, in-process runtime for the Yokerun CLI.
- * Replaces the 176KB HTTP/SSE multi-tenant server monolith with direct
- * in-process wiring of AgentEngine, LocalStateStore, InProcessEventBus,
- * RiskPolicyGate, StandardToolRouter, and LocalSandboxProvider.
+ * Wires AgentEngine, LocalStateStore, InProcessEventBus, RiskPolicyGate,
+ * StandardToolRouter (with subagent delegation + verification + MCP),
+ * LayeredContextManager (with manual compaction), and SandboxBackendRouter
+ * (local, Linux Landlock, srt-local, docker, modal).
  */
 export class YokerunRuntime {
   readonly workspaceRoot: string;
@@ -108,24 +116,31 @@ export class YokerunRuntime {
   readonly contextManager: LayeredContextManager;
   readonly checkpointManager: SessionCheckpointManager;
   readonly provider: ProviderAdapter;
+  readonly sandboxRouter: SandboxBackendRouter;
 
-  private sandboxProvider = new LocalSandboxProvider();
-  private activeSandboxes = new Map<string, SandboxHandle>();
+  private mockMode: boolean;
+  private mcpBootstrapped = false;
   private activeAbortControllers = new Map<string, AbortController>();
 
   constructor(opts: YokerunRuntimeOptions = {}) {
     this.workspaceRoot = path.resolve(opts.workspaceRoot ?? process.cwd());
     this.config = loadYokerunConfig(this.workspaceRoot, opts.configOverrides);
     this.dataDir = resolveDataDir(this.workspaceRoot, opts.dataDir ?? this.config.dataDir);
+    this.mockMode = Boolean(opts.mock);
 
     this.stateStore = new LocalStateStore({ dataDir: this.dataDir });
     this.eventBus = new InProcessEventBus();
     this.checkpointManager = new SessionCheckpointManager(this.stateStore);
+    this.sandboxRouter = new SandboxBackendRouter();
     this.contextManager = new LayeredContextManager({
       workspaceRoot: this.workspaceRoot,
     });
     this.policyGate = new RiskPolicyGate({
-      osEnforcedSandbox: this.config.sandbox === "docker" || this.config.sandbox === "modal",
+      osEnforcedSandbox: this.sandboxRouter.isOsEnforced(this.config.sandbox),
+      isOsEnforced: (state) => {
+        const sb = (state.runtime as YokerunSandboxBackend | undefined) ?? this.config.sandbox;
+        return this.sandboxRouter.isOsEnforced(sb);
+      },
       defaultConfirmationPolicy: this.config.confirmationPolicy,
     });
     this.toolRouter = new StandardToolRouter({
@@ -133,8 +148,49 @@ export class YokerunRuntime {
       dataDir: this.dataDir,
       sandboxEnabled: true,
       ensureSandbox: (state) => this.ensureSandbox(state),
+      requiresRemoteSandbox: (state) => state.runtime === "modal" || state.runtime === "docker" || state.runtime === "landlock",
       requestSandbox: (handleId, method, reqPath, body) =>
         this.requestSandbox(handleId, method, reqPath, body),
+      onVerify: async (commands) => {
+        const res = runWorkspaceVerification(this.workspaceRoot, { commands });
+        return {
+          output: res,
+          error: res.passed ? undefined : res.condensedError,
+        };
+      },
+      onDelegate: async (input, ctx): Promise<ToolExecutionResult> => {
+        const prompt = String(input.prompt ?? input.objective ?? input.task ?? "").trim();
+        if (!prompt) {
+          return { output: null, error: "Delegation requires a non-empty prompt." };
+        }
+        const child = await this.runObjective({
+          objective: prompt,
+          model: ctx.state.model,
+          mode: "ask",
+          maxIterations: 10,
+          strict: true,
+          signal: ctx.signal,
+        });
+        return {
+          output: {
+            childSessionId: child.sessionId,
+            childRunId: child.runId,
+            phase: child.state.phase,
+            summary: child.finalText,
+            usage: child.state.usage,
+          },
+        };
+      },
+      onHandoff: async (brief, ctx): Promise<ToolExecutionResult> => {
+        const now = Date.now();
+        const handoffMsg: Message = {
+          info: { id: `msg_handoff_${crypto.randomUUID().slice(0, 8)}`, role: "assistant", summary: true },
+          createdAt: now,
+          parts: [{ type: "compaction", summary: brief, compactedMessages: 0 }],
+        };
+        await this.stateStore.saveMessage(LOCAL_TENANT_ID, ctx.sessionId, handoffMsg);
+        return { output: { handoffRecorded: true, length: brief.length } };
+      },
     });
     this.provider =
       opts.provider ??
@@ -144,12 +200,45 @@ export class YokerunRuntime {
       });
   }
 
+  async connectMcpServer(name: string, cfg: McpServerEntry): Promise<{ name: string; connected: boolean; error?: string }> {
+    try {
+      if (cfg.url) {
+        await this.toolRouter.mcpManager.connectHttpMcpServer(name, cfg.url, {
+          headers: cfg.headers,
+        });
+        return { name, connected: true };
+      }
+      if (cfg.command) {
+        await this.toolRouter.mcpManager.connectStdioMcpServer(name, cfg.command, cfg.args ?? [], {
+          cwd: this.workspaceRoot,
+          env: cfg.env,
+        });
+        return { name, connected: true };
+      }
+      return { name, connected: false, error: "MCP server config requires `command` or `url`." };
+    } catch (err) {
+      return { name, connected: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async connectConfiguredMcpServers(): Promise<Array<{ name: string; connected: boolean; error?: string }>> {
+    if (this.mcpBootstrapped) return [];
+    this.mcpBootstrapped = true;
+    const entries = Object.entries(this.config.mcpServers ?? {});
+    const results: Array<{ name: string; connected: boolean; error?: string }> = [];
+    for (const [name, cfg] of entries) {
+      results.push(await this.connectMcpServer(name, cfg));
+    }
+    return results;
+  }
+
   private async ensureSandbox(state: RunState): Promise<{ id: string; workspacePath: string }> {
     const existingId = state.sandboxHandleId;
-    if (existingId && this.activeSandboxes.has(existingId)) {
+    if (existingId && this.sandboxRouter.list().some((s) => s.id === existingId)) {
       return { id: existingId, workspacePath: this.workspaceRoot };
     }
-    const handle = await this.sandboxProvider.create({
+    const backend = (state.runtime as YokerunSandboxBackend | undefined) ?? this.config.sandbox;
+    const created = await this.sandboxRouter.create(backend, {
       runId: state.runId,
       sessionId: state.sessionId,
       tenantId: LOCAL_TENANT_ID,
@@ -159,8 +248,7 @@ export class YokerunRuntime {
         workspacePath: this.workspaceRoot,
       }),
     });
-    this.activeSandboxes.set(handle.id, handle);
-    return { id: handle.id, workspacePath: this.workspaceRoot };
+    return { id: created.id, workspacePath: this.workspaceRoot };
   }
 
   private async requestSandbox(
@@ -169,14 +257,7 @@ export class YokerunRuntime {
     reqPath: string,
     body?: Record<string, unknown>
   ): Promise<{ status: number; body: Record<string, unknown> }> {
-    const daemon = getActiveSandboxDaemon(handleId);
-    if (!daemon) {
-      return { status: 404, body: { error: `Sandbox not found: ${handleId}` } };
-    }
-    const headers: Record<string, string | undefined> = daemon.config.sessionKey
-      ? { "x-session-key": daemon.config.sessionKey }
-      : {};
-    return daemon.handleRequest(method, reqPath, headers, body);
+    return this.sandboxRouter.request(handleId, method, reqPath, body);
   }
 
   private buildEngineDeps(opts?: {
@@ -197,7 +278,7 @@ export class YokerunRuntime {
       workspaceRoot: this.workspaceRoot,
       resolveSessionWorkspace: () => this.workspaceRoot,
       ensureSandbox: (state) => this.ensureSandbox(state),
-      deferSandbox: () => true,
+      deferSandbox: (state) => ((state.runtime as YokerunSandboxBackend | undefined) ?? this.config.sandbox) === "local",
       requestSandbox: (handleId, method, reqPath, body) =>
         this.requestSandbox(handleId, method, reqPath, body),
       signalFor: (runId) => this.activeAbortControllers.get(runId)?.signal,
@@ -207,9 +288,56 @@ export class YokerunRuntime {
       onReasoningDelta: (_tenantId, _sessionId, _messageId, delta) => {
         opts?.onReasoningDelta?.(delta);
       },
+      onRunVerification: async () => runWorkspaceVerification(this.workspaceRoot),
+      onRunReviewer: async () => runWorkspaceReviewer(this.workspaceRoot),
       onCreateCheckpoint: async (state, message, automatic) => {
         return this.createGitCheckpoint(state.sessionId, message, automatic);
       },
+    };
+  }
+
+  verifyWorkspace(commands?: string[]): { verification: VerificationResult; review: ReviewerResult } {
+    const verification = runWorkspaceVerification(this.workspaceRoot, { commands });
+    const review = runWorkspaceReviewer(this.workspaceRoot);
+    return { verification, review };
+  }
+
+  async compactSession(sessionId: string): Promise<{ compacted: boolean; beforeCount: number; afterCount: number; summary: string }> {
+    const messages = await this.getMessages(sessionId);
+    if (messages.length <= 2) {
+      return {
+        compacted: false,
+        beforeCount: messages.length,
+        afterCount: messages.length,
+        summary: "Session has too few messages to compact.",
+      };
+    }
+
+    const keepTail = messages.slice(-2);
+    const toCompact = messages.slice(0, -2);
+    const lines: string[] = [];
+    for (const m of toCompact) {
+      const text = m.parts
+        .filter((p): p is { type: "text"; text: string } => p.type === "text")
+        .map((p) => p.text)
+        .join(" ")
+        .trim();
+      if (text) lines.push(`${m.info.role}: ${text.slice(0, 180)}`);
+    }
+    const summary = `Compacted ${toCompact.length} earlier messages:\n${lines.slice(-12).join("\n")}`;
+    const compactionMsg: Message = {
+      info: { id: `msg_compact_${crypto.randomUUID().slice(0, 8)}`, role: "assistant", summary: true },
+      createdAt: Date.now(),
+      parts: [{ type: "compaction", summary, compactedMessages: toCompact.length }],
+    };
+
+    const nextMessages = [compactionMsg, ...keepTail];
+    await this.stateStore.replaceMessages(LOCAL_TENANT_ID, sessionId, nextMessages);
+    return {
+      compacted: true,
+      beforeCount: messages.length,
+      afterCount: nextMessages.length,
+      summary,
     };
   }
 
@@ -304,6 +432,8 @@ export class YokerunRuntime {
   }
 
   async runObjective(opts: RunObjectiveOptions): Promise<RunObjectiveResult> {
+    await this.connectConfiguredMcpServers();
+
     const session = opts.sessionId
       ? (await this.getSession(opts.sessionId)) ??
         (await this.createSession({
@@ -389,7 +519,6 @@ export class YokerunRuntime {
           } else if (opts.onPermissionRequest) {
             reply = await opts.onPermissionRequest(state.pendingApproval);
           } else {
-            // Non-interactive caller without handler: fail closed
             reply = "reject";
           }
           const applied = await applyPermissionDecisionToState(state, reply, deps);
@@ -480,12 +609,8 @@ export class YokerunRuntime {
     });
   }
 
-  listSandboxes(): Array<{ id: string; provider: string; sessionId: string }> {
-    return Array.from(this.activeSandboxes.values()).map((h) => ({
-      id: h.id,
-      provider: h.providerId,
-      sessionId: h.sessionId,
-    }));
+  listSandboxes(): Array<{ id: string; provider: string; sessionId: string; osEnforced: boolean }> {
+    return this.sandboxRouter.list();
   }
 
   async execInSandbox(sandboxId: string, command: string) {
@@ -493,11 +618,7 @@ export class YokerunRuntime {
   }
 
   async destroySandbox(sandboxId: string): Promise<boolean> {
-    const handle = this.activeSandboxes.get(sandboxId);
-    if (!handle) return false;
-    await this.sandboxProvider.destroy(handle);
-    this.activeSandboxes.delete(sandboxId);
-    return true;
+    return this.sandboxRouter.destroy(sandboxId);
   }
 
   listSkills() {
@@ -512,18 +633,21 @@ export class YokerunRuntime {
     return runEvalSuite(suite, opts);
   }
 
+  async runLiveEval(opts?: { model?: string; k?: number; filePath?: string }): Promise<LiveEvalReport> {
+    const model = opts?.model ?? (this.mockMode ? "mock/demo" : this.config.model);
+    return runLiveEvalSuite({
+      createRuntime: (ws) => new YokerunRuntime({ workspaceRoot: ws, mock: this.mockMode || model.startsWith("mock/") }),
+      model,
+      k: opts?.k ?? 2,
+      filePath: opts?.filePath,
+    });
+  }
+
   async dispose(): Promise<void> {
     for (const ctrl of this.activeAbortControllers.values()) {
       ctrl.abort(new Error("Runtime disposed"));
     }
     this.activeAbortControllers.clear();
-    for (const handle of this.activeSandboxes.values()) {
-      try {
-        await this.sandboxProvider.destroy(handle);
-      } catch {
-        // Best-effort cleanup
-      }
-    }
-    this.activeSandboxes.clear();
+    await this.sandboxRouter.destroyAll();
   }
 }

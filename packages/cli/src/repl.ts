@@ -62,6 +62,8 @@ export async function runInteractiveRepl(
           [
             "Slash commands:",
             "  /model <provider/model>  Switch active model",
+            "  /compact                 Compact earlier conversation history",
+            "  /verify                  Run workspace verification & tamper check",
             "  /sessions                List saved local sessions",
             "  /checkpoints             List checkpoints for current session",
             "  /rewind <sha>            Rewind workspace files to checkpoint",
@@ -77,6 +79,24 @@ export async function runInteractiveRepl(
       if (line.startsWith("/model ")) {
         currentModel = line.slice("/model ".length).trim();
         io.stdout(`Active model set to ${currentModel}\n`);
+        continue;
+      }
+
+      if (line === "/compact") {
+        const res = await runtime.compactSession(sessionId);
+        io.stdout(
+          res.compacted
+            ? `Compacted session (${res.beforeCount} -> ${res.afterCount} messages)\n`
+            : `${res.summary}\n`
+        );
+        continue;
+      }
+
+      if (line === "/verify") {
+        const res = runtime.verifyWorkspace();
+        io.stdout(
+          `Verification: ${res.verification.passed ? "PASS" : "FAIL"} | Tamper Guard: ${res.review.tamperingDetected ? "TAMPERING DETECTED" : "CLEAN"}\n`
+        );
         continue;
       }
 

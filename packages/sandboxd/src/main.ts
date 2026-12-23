@@ -37,7 +37,7 @@ if (isMain) {
     policy,
     workspacePath: "/workspace",
     memoriesPath: "/memories",
-    tmpPath: "/tmp/oh",
+    tmpPath: "/tmp/yokerun",
     shadowGitDir: "/oh/.shadow-git",
     policyFilePath: "/oh/policy.json",
     srtSettingsPath: "/oh/srt-settings.json",
