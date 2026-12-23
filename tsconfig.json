@@ -1,0 +1,39 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "noUncheckedIndexedAccess": true,
+    "paths": {
+      "@yokerun/sdk": [
+        "./packages/sdk/src/index.ts"
+      ],
+      "@yokerun/core": [
+        "./packages/core/src/index.ts"
+      ],
+      "@yokerun/sandboxd": [
+        "./packages/sandboxd/src/index.ts"
+      ],
+      "@yokerun/runtime": [
+        "./packages/runtime/src/index.ts"
+      ],
+      "@yokerun/cli": [
+        "./packages/cli/src/index.ts"
+      ]
+    }
+  },
+  "include": [
+    "packages/*/src",
+    "tests"
+  ]
+}

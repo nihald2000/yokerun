@@ -1,0 +1,13 @@
+{
+  "name": "@yokerun/core",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "optionalDependencies": {
+    "modal": "^0.11.1",
+    "pg": "^8.13.0",
+    "ioredis": "^5.4.1"
+  }
+}

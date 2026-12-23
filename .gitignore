@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.yokerun/
+.env
+.env.local
+*.log
+crates/yokerun-sandboxd/target/

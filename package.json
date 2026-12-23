@@ -1,0 +1,42 @@
+{
+  "name": "yokerun",
+  "version": "1.0.0",
+  "description": "CLI-first, zero-server AI coding and verification agent harness",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "yokerun": "./packages/cli/bin/yokerun.mjs",
+    "yoke": "./packages/cli/bin/yokerun.mjs"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "yoke": "tsx packages/cli/src/main.ts",
+    "yokerun": "tsx packages/cli/src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test --test-timeout=120000 \"tests/**/*.test.ts\"",
+    "test:cli": "node --import tsx --test --test-timeout=60000 tests/yokerun-cli-runtime.test.ts",
+    "eval": "tsx packages/cli/src/main.ts eval smoke-20",
+    "sandboxd:build": "cargo build --release --manifest-path crates/yokerun-sandboxd/Cargo.toml",
+    "sandboxd:test": "cargo test --manifest-path crates/yokerun-sandboxd/Cargo.toml"
+  },
+  "dependencies": {
+    "tsx": "^4.19.0",
+    "ws": "^8.23.4"
+  },
+  "optionalDependencies": {
+    "ioredis": "^5.4.1",
+    "modal": "^0.11.1",
+    "pg": "^8.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.7.0"
+  }
+}

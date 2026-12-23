@@ -1,0 +1,17 @@
+{
+  "name": "@yokerun/cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "bin": {
+    "yokerun": "./bin/yokerun.mjs",
+    "yoke": "./bin/yokerun.mjs"
+  },
+  "dependencies": {
+    "@yokerun/sdk": "*",
+    "@yokerun/core": "*",
+    "@yokerun/runtime": "*"
+  }
+}

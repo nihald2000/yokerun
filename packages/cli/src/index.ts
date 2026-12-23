@@ -1,0 +1,399 @@
+import { execSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import type { RunMode } from "@yokerun/sdk";
+import {
+  detectConfiguredProviders,
+  initWorkspaceConfig,
+  YokerunRuntime,
+} from "@yokerun/runtime";
+import { runAcpStdioServer } from "./acp.ts";
+import {
+  createEventRenderer,
+  createProcessIO,
+  promptPermissionInteractive,
+  promptQuestionInteractive,
+  type TerminalIO,
+} from "./render.ts";
+import { runInteractiveRepl } from "./repl.ts";
+
+export interface CliResult {
+  exitCode: number;
+  stdout: string;
+  data?: unknown;
+}
+
+export interface CliExecutionContext {
+  io?: TerminalIO;
+  runtime?: YokerunRuntime;
+  cwd?: string;
+}
+
+const VERSION = "1.0.0";
+
+function getFlagValue(args: string[], flag: string): string | undefined {
+  const idx = args.indexOf(flag);
+  if (idx === -1 || idx + 1 >= args.length) return undefined;
+  return args[idx + 1];
+}
+
+function hasBinary(cmd: string): boolean {
+  try {
+    execSync(`which ${cmd}`, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function buildHelpText(): string {
+  return [
+    `Yokerun CLI v${VERSION} (commands: yokerun, yoke)`,
+    "Zero-server, CLI-first AI coding and verification harness.",
+    "",
+    "Usage:",
+    '  yoke run "<objective>" [options]       Run an agent task directly in this workspace',
+    "  yoke chat [options]                    Start interactive multi-turn terminal REPL",
+    "  yoke runs [ls|show|cancel <run-id>]    Inspect or cancel saved local runs",
+    "  yoke sessions [ls|show|delete|checkpoints|rewind|fork <id>]",
+    "  yoke sandbox [ls|exec|destroy]         Inspect or manage active sandboxes",
+    "  yoke model probe <provider/model>      Probe model wire format & capabilities",
+    "  yoke skills [ls]                       List loaded workspace & global skills",
+    "  yoke eval [smoke-20|long-horizon|model-compat] [--k <n>] [--judge]",
+    "  yoke config [init|show]                Initialize or view .yokerun/config.json",
+    "  yoke doctor                            Check local toolchain & provider keys",
+    "  yoke acp                               Start stdio JSON-RPC 2.0 ACP mode for editors",
+    "",
+    "Common flags for `yoke run` / `yoke chat`:",
+    "  --mode chat|task|long_task|ask         Execution mode (default: task)",
+    "  --model <provider/model>               Model ID (e.g. anthropic/claude-sonnet-4-5, mock/demo)",
+    "  --sandbox local|srt-local|docker|modal Sandbox isolation backend (default: local)",
+    "  --budget-usd <num>                     Max spend per run in USD",
+    "  --max-iterations <num>                 Max agent loop iterations",
+    "  --session <session-id>                 Continue an existing local session",
+    "  --cwd <dir>                            Target workspace directory",
+    "  --yes                                  Auto-approve interactive permission prompts",
+    "  --strict                               Fail closed (deny) on any confirmation prompt",
+    "  --mock                                 Use deterministic offline mock model",
+    "  --json                                 Stream NDJSON events / JSON output",
+  ].join("\n");
+}
+
+export async function runYokerunCli(
+  argv: string[],
+  ctx: CliExecutionContext = {}
+): Promise<CliResult> {
+  const isJson = argv.includes("--json");
+  const isMock = argv.includes("--mock");
+  const autoApprove = argv.includes("--yes") || argv.includes("-y");
+  const strict = argv.includes("--strict");
+  const showReasoning = argv.includes("--reasoning");
+  const cwdFlag = getFlagValue(argv, "--cwd");
+  const workspaceRoot = path.resolve(cwdFlag ?? ctx.cwd ?? process.cwd());
+
+  const cmd = argv[0] ?? "help";
+
+  if (cmd === "--version" || cmd === "-v" || cmd === "version") {
+    const out = isJson ? JSON.stringify({ name: "yokerun", version: VERSION }) : `yokerun ${VERSION}`;
+    return { exitCode: 0, stdout: out, data: { version: VERSION } };
+  }
+
+  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+    return { exitCode: 0, stdout: buildHelpText() };
+  }
+
+  // `yoke config init|show`
+  if (cmd === "config") {
+    const sub = argv[1] ?? "show";
+    if (sub === "init") {
+      const res = initWorkspaceConfig(workspaceRoot, argv.includes("--force"));
+      const out = isJson
+        ? JSON.stringify(res, null, 2)
+        : res.created
+          ? `Initialized Yokerun config at ${res.path}`
+          : `Config already exists at ${res.path} (pass --force to overwrite)`;
+      return { exitCode: 0, stdout: out, data: res };
+    }
+    const ownedRuntime = !ctx.runtime;
+    const runtime = ctx.runtime ?? new YokerunRuntime({ workspaceRoot, mock: isMock });
+    try {
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify(runtime.config, null, 2),
+        data: runtime.config,
+      };
+    } finally {
+      if (ownedRuntime) await runtime.dispose();
+    }
+  }
+
+  // `yoke doctor`
+  if (cmd === "doctor") {
+    const report = {
+      version: VERSION,
+      node: process.version,
+      workspaceRoot,
+      dataDir: path.join(workspaceRoot, ".yokerun"),
+      configPresent: fs.existsSync(path.join(workspaceRoot, ".yokerun", "config.json")),
+      binaries: {
+        git: hasBinary("git"),
+        docker: hasBinary("docker"),
+        cargo: hasBinary("cargo"),
+        yokerunSandboxd: hasBinary("yokerun-sandboxd"),
+      },
+      providers: detectConfiguredProviders(),
+    };
+    const out = isJson
+      ? JSON.stringify(report, null, 2)
+      : [
+          `Yokerun Doctor (v${VERSION})`,
+          `  Node:      ${report.node}`,
+          `  Workspace: ${report.workspaceRoot}`,
+          `  Config:    ${report.configPresent ? "found (.yokerun/config.json)" : "not initialized (run `yoke config init`)"}`,
+          `  Binaries:  git=${report.binaries.git} docker=${report.binaries.docker} cargo=${report.binaries.cargo} yokerun-sandboxd=${report.binaries.yokerunSandboxd}`,
+          "  Providers:",
+          ...report.providers.map((p) => `    ${p.provider.padEnd(11)} ${p.configured ? "configured" : "missing"} (${p.envVar})`),
+        ].join("\n");
+    return { exitCode: 0, stdout: out, data: report };
+  }
+
+  const ownedRuntime = !ctx.runtime;
+  const runtime = ctx.runtime ?? new YokerunRuntime({ workspaceRoot, mock: isMock });
+  const io = ctx.io ?? createProcessIO();
+
+  try {
+    // `yoke model probe <id>`
+    if (cmd === "model") {
+      const sub = argv[1] ?? "probe";
+      if (sub === "probe") {
+        const modelId = argv[2] ?? runtime.config.model;
+        const profile = await runtime.probeModel(modelId);
+        const out = isJson
+          ? JSON.stringify({ modelId, profile }, null, 2)
+          : [
+              `Model Probe: ${modelId}`,
+              `  wire:               ${profile.wire}`,
+              `  contextWindow:      ${profile.contextWindow}`,
+              `  outputParam:        ${profile.outputParam}`,
+              `  toolCalling:        ${profile.toolCalling}`,
+              `  streamingToolCalls: ${profile.streamingToolCalls}`,
+            ].join("\n");
+        return { exitCode: 0, stdout: out, data: profile };
+      }
+    }
+
+    // `yoke eval [suite]`
+    if (cmd === "eval") {
+      const suiteArg = argv[1];
+      const suiteName =
+        suiteArg === "long-horizon" || suiteArg === "model-compat" ? suiteArg : "smoke-20";
+      const kStr = getFlagValue(argv, "--k");
+      const k = kStr ? Number.parseInt(kStr, 10) : 3;
+      const enableLlmJudge = argv.includes("--judge");
+      const report = await runtime.runEval(suiteName, { k, enableLlmJudge });
+      return {
+        exitCode: report.passHatKRate > 0 ? 0 : 1,
+        stdout: JSON.stringify(report, null, 2),
+        data: report,
+      };
+    }
+
+    // `yoke skills [ls]`
+    if (cmd === "skills") {
+      const skills = runtime.listSkills();
+      const out = isJson
+        ? JSON.stringify({ skills }, null, 2)
+        : skills.length === 0
+          ? "No skills loaded (add SKILL.md files under .yokerun/skills/)."
+          : skills.map((s) => `${s.id}\t${s.name}\t${s.description ?? ""}`).join("\n");
+      return { exitCode: 0, stdout: out, data: { skills } };
+    }
+
+    // `yoke runs [ls|show|cancel <id>]`
+    if (cmd === "runs") {
+      const sub = argv[1] ?? "ls";
+      if (sub === "show" && argv[2]) {
+        const run = await runtime.getRun(argv[2]);
+        if (!run) return { exitCode: 1, stdout: `Run not found: ${argv[2]}` };
+        return { exitCode: 0, stdout: JSON.stringify(run, null, 2), data: run };
+      }
+      if (sub === "cancel" && argv[2]) {
+        const run = await runtime.cancelRun(argv[2]);
+        if (!run) return { exitCode: 1, stdout: `Run not found: ${argv[2]}` };
+        return { exitCode: 0, stdout: JSON.stringify(run, null, 2), data: run };
+      }
+      const runs = await runtime.listRuns();
+      const out = isJson
+        ? JSON.stringify({ runs }, null, 2)
+        : runs.length === 0
+          ? "No runs recorded yet."
+          : runs
+              .map((r) => `${r.id}\t${r.phase}\t${r.mode}\titer=${r.iteration}\t$${(r.cost ?? 0).toFixed(4)}`)
+              .join("\n");
+      return { exitCode: 0, stdout: out, data: { runs } };
+    }
+
+    // `yoke sessions [ls|show|delete|checkpoints|rewind|fork <id>]`
+    if (cmd === "sessions" || cmd === "session") {
+      const sub = argv[1] ?? "ls";
+      const sessionId = argv[2];
+      if (sub === "ls") {
+        const sessions = await runtime.listSessions();
+        const out = isJson
+          ? JSON.stringify({ sessions }, null, 2)
+          : sessions.length === 0
+            ? "No sessions recorded yet."
+            : sessions.map((s) => `${s.id}\t${s.title}`).join("\n");
+        return { exitCode: 0, stdout: out, data: { sessions } };
+      }
+      if (!sessionId) {
+        return { exitCode: 1, stdout: "Error: session ID required" };
+      }
+      if (sub === "show") {
+        const session = await runtime.getSession(sessionId);
+        if (!session) return { exitCode: 1, stdout: `Session not found: ${sessionId}` };
+        const messages = await runtime.getMessages(sessionId);
+        return { exitCode: 0, stdout: JSON.stringify({ session, messages }, null, 2), data: { session, messages } };
+      }
+      if (sub === "delete") {
+        await runtime.deleteSession(sessionId);
+        return { exitCode: 0, stdout: JSON.stringify({ deleted: sessionId }), data: { deleted: sessionId } };
+      }
+      if (sub === "checkpoints") {
+        const checkpoints = await runtime.listCheckpoints(sessionId);
+        return { exitCode: 0, stdout: JSON.stringify({ checkpoints }, null, 2), data: { checkpoints } };
+      }
+      if (sub === "rewind") {
+        const cp = getFlagValue(argv, "--checkpoint") ?? argv[3];
+        if (!cp) return { exitCode: 1, stdout: "Error: --checkpoint <sha> required" };
+        const res = await runtime.rewindSession(sessionId, cp, {
+          files: !argv.includes("--no-files"),
+          conversation: argv.includes("--conversation"),
+        });
+        return { exitCode: 0, stdout: JSON.stringify(res, null, 2), data: res };
+      }
+      if (sub === "fork") {
+        const res = await runtime.forkSession(sessionId, {
+          checkpoint: getFlagValue(argv, "--checkpoint"),
+          atMessageId: getFlagValue(argv, "--at-message"),
+        });
+        return { exitCode: 0, stdout: JSON.stringify(res, null, 2), data: res };
+      }
+    }
+
+    // `yoke sandbox [ls|exec|destroy]`
+    if (cmd === "sandbox") {
+      const sub = argv[1] ?? "ls";
+      if (sub === "ls") {
+        const sandboxes = runtime.listSandboxes();
+        return { exitCode: 0, stdout: JSON.stringify({ sandboxes }, null, 2), data: { sandboxes } };
+      }
+      if (sub === "exec" && argv[2]) {
+        const command = getFlagValue(argv, "--cmd") ?? "pwd";
+        const res = await runtime.execInSandbox(argv[2], command);
+        return { exitCode: res.status === 200 ? 0 : 1, stdout: JSON.stringify(res.body, null, 2), data: res.body };
+      }
+      if (sub === "destroy" && argv[2]) {
+        const ok = await runtime.destroySandbox(argv[2]);
+        return { exitCode: ok ? 0 : 1, stdout: JSON.stringify({ destroyed: ok, sandboxId: argv[2] }), data: { destroyed: ok } };
+      }
+    }
+
+    // `yoke acp`
+    if (cmd === "acp") {
+      await runAcpStdioServer(runtime, { mock: isMock });
+      return { exitCode: 0, stdout: "" };
+    }
+
+    // `yoke chat`
+    if (cmd === "chat") {
+      const code = await runInteractiveRepl(runtime, io, {
+        sessionId: getFlagValue(argv, "--session"),
+        model: getFlagValue(argv, "--model"),
+        autoApprove,
+        strict,
+        showReasoning,
+      });
+      return { exitCode: code, stdout: "" };
+    }
+
+    // `yoke run "<objective>"`
+    if (cmd === "run") {
+      const flagsWithValues = new Set([
+        "--mode",
+        "--model",
+        "--sandbox",
+        "--budget-usd",
+        "--max-iterations",
+        "--session",
+        "--cwd",
+      ]);
+      const positional: string[] = [];
+      for (let i = 1; i < argv.length; i++) {
+        const a = argv[i]!;
+        if (flagsWithValues.has(a)) {
+          i++;
+          continue;
+        }
+        if (a.startsWith("-")) continue;
+        positional.push(a);
+      }
+      const objective = positional.join(" ").trim();
+      if (!objective) {
+        return { exitCode: 1, stdout: 'Error: objective required. Example: yoke run "Fix failing tests"' };
+      }
+
+      const mode = (getFlagValue(argv, "--mode") as RunMode | undefined) ?? runtime.config.mode;
+      const model = getFlagValue(argv, "--model") ?? (isMock ? "mock/demo" : runtime.config.model);
+      const sandbox = (getFlagValue(argv, "--sandbox") as "local" | "srt-local" | "docker" | "modal" | undefined) ?? runtime.config.sandbox;
+      const budgetStr = getFlagValue(argv, "--budget-usd");
+      const iterStr = getFlagValue(argv, "--max-iterations");
+      const sessionId = getFlagValue(argv, "--session");
+
+      const renderer = createEventRenderer(io, { json: isJson, showReasoning });
+      const result = await runtime.runObjective({
+        objective,
+        sessionId,
+        model,
+        mode,
+        sandbox,
+        budgetUsd: budgetStr ? Number.parseFloat(budgetStr) : undefined,
+        maxIterations: iterStr ? Number.parseInt(iterStr, 10) : undefined,
+        autoApprove,
+        strict,
+        onEvent: (ev) => renderer.onEvent(ev),
+        onTextDelta: (d) => renderer.onTextDelta(d),
+        onReasoningDelta: (d) => renderer.onReasoningDelta(d),
+        onPermissionRequest: (req) => promptPermissionInteractive(io, req),
+        onQuestion: (q) => promptQuestionInteractive(io, q),
+      });
+      renderer.finish(result.state, result.finalText);
+
+      const summary = {
+        runId: result.runId,
+        sessionId: result.sessionId,
+        phase: result.state.phase,
+        model: result.state.model,
+        mode: result.state.mode,
+        iterations: result.state.iteration,
+        usage: result.state.usage,
+        cost: result.state.cost,
+        finalText: result.finalText,
+      };
+      return {
+        exitCode: result.state.phase === "failed" || result.state.phase === "cancelled" ? 1 : 0,
+        stdout: isJson ? JSON.stringify(summary) : result.finalText,
+        data: summary,
+      };
+    }
+
+    return {
+      exitCode: 1,
+      stdout: `Unknown command: "${cmd}". Run \`yoke help\` for usage.`,
+    };
+  } finally {
+    if (ownedRuntime) {
+      await runtime.dispose();
+    }
+  }
+}
