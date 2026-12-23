@@ -1,6 +1,7 @@
 export interface ModelProfile {
   wire: "openai-chat" | "openai-responses" | "anthropic" | "bedrock-converse" | "gemini";
   contextWindow: number; // the SERVED window, not the marketing number
+  inputLimit?: number; // optional provider-reported max input tokens (min with contextWindow)
   maxOutputTokens: number;
   outputParam: "max_tokens" | "max_completion_tokens";
   toolCalling: "native" | "native-unreliable" | "text" | "none";
@@ -557,10 +558,11 @@ export interface ProbeTransportResult {
   usageReported: boolean;
   acceptedMaxCompletionTokens: boolean;
   measuredContextWindow?: number;
+  measuredInputLimit?: number;
 }
 
 /**
- * Empirically probes a model (`oh model probe <id>`) and stores the measured profile (§4 B.1).
+ * Empirically probes a model (`yoke models`) and stores the measured profile (§4 B.1).
  */
 export async function probeModelCapabilities(
   modelId: string,
@@ -579,6 +581,7 @@ export async function probeModelCapabilities(
     streamingToolCalls: result.streamingToolCallSucceeded,
     usageInStream: result.usageReported,
     contextWindow: result.measuredContextWindow ?? base.contextWindow,
+    inputLimit: result.measuredInputLimit ?? base.inputLimit,
   };
   registerMeasuredProfile(modelId, measured);
   return measured;

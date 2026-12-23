@@ -8,7 +8,9 @@ import {
   initWorkspaceConfig,
   locateLandlockBinary,
   openSystemBrowser,
+  runRustContextPlan,
   YokerunRuntime,
+  type CodeModeSetting,
   type YokerunSandboxBackend,
 } from "@yokerun/runtime";
 import { runAcpStdioServer } from "./acp.ts";
@@ -33,7 +35,7 @@ export interface CliExecutionContext {
   cwd?: string;
 }
 
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 
 function getFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -72,6 +74,8 @@ export function buildHelpText(): string {
     "  yoke auth [login|profiles|use|logout|usage|models] Sign in with ChatGPT (zero API key)",
     "  yoke diff [--file <path>] [--revert <path>] Inspect or selectively revert workspace changes",
     "  yoke worktree [ls|diff|apply|rm <id>]  Manage isolated git worktree runs",
+    "  yoke codemode schema [--namespace <ns>] [--query <q>] Inspect generated Code Mode TS API",
+    "  yoke context plan [--window <tokens>] [--measured <tokens>] Inspect Rust/TS dynamic context budget",
     "  yoke verify [--cmd <cmd>] [--json]     Run workspace verification & test-tamper check",
     "  yoke runs [ls|show|cancel <run-id>]    Inspect or cancel saved local runs",
     "  yoke sessions [ls|show|compact|delete|checkpoints|rewind|fork <id>]",
@@ -328,6 +332,70 @@ export async function runYokerunCli(
     }
 
     // `yoke verify [--cmd "..."]`
+    if (cmd === "codemode") {
+      const sub = effectiveArgv[1] ?? "schema";
+      if (sub === "schema") {
+        await runtime.connectConfiguredMcpServers();
+        const ns = getFlagValue(effectiveArgv, "--namespace") ?? getFlagValue(effectiveArgv, "--ns");
+        const q = getFlagValue(effectiveArgv, "--query") ?? getFlagValue(effectiveArgv, "-q");
+        const modeOverride = getFlagValue(effectiveArgv, "--mode") as CodeModeSetting | undefined;
+        if (modeOverride === "off" || modeOverride === "mcp" || modeOverride === "all") {
+          runtime.codeMode.setMode(modeOverride);
+        }
+        const api = runtime.codeMode.generateTypeScriptApi({ namespace: ns, query: q });
+        const out = isJson
+          ? JSON.stringify(api, null, 2)
+          : [
+              `Namespaces (${api.namespaces.length}): ${api.namespaces.join(", ") || "(none)"}`,
+              `Matched tools: ${api.matchedCount}/${api.totalCount}`,
+              "",
+              api.typescript,
+            ].join("\n");
+        return { exitCode: 0, stdout: out, data: api };
+      }
+      return { exitCode: 1, stdout: `Unknown codemode subcommand: ${sub}. Use: yoke codemode schema` };
+    }
+
+    if (cmd === "context") {
+      const sub = effectiveArgv[1] ?? "plan";
+      if (sub === "plan") {
+        const windowArg = getFlagValue(effectiveArgv, "--window") ?? getFlagValue(effectiveArgv, "-w");
+        const measuredArg = getFlagValue(effectiveArgv, "--measured") ?? getFlagValue(effectiveArgv, "-m");
+        const inputLimitArg = getFlagValue(effectiveArgv, "--input-limit");
+        const workingCapArg = getFlagValue(effectiveArgv, "--working-cap");
+        const activeModel = getFlagValue(effectiveArgv, "--model") ?? runtime.config.model;
+        const contextWindow = windowArg
+          ? Number.parseInt(windowArg, 10)
+          : runtime.contextManager.resolveContextWindow(activeModel);
+        const measured = measuredArg ? Number.parseInt(measuredArg, 10) : 0;
+        const { plan, engine } = runRustContextPlan(
+          {
+            limits: {
+              contextWindow,
+              inputLimit: inputLimitArg ? Number.parseInt(inputLimitArg, 10) : undefined,
+              workingCap: workingCapArg ? Number.parseInt(workingCapArg, 10) : runtime.config.context?.workingCap,
+            },
+            measuredAnchorTokens: Number.isFinite(measured) ? measured : 0,
+          },
+          runtime.workspaceRoot
+        );
+        const out = isJson
+          ? JSON.stringify({ engine, model: activeModel, ...plan }, null, 2)
+          : [
+              `Context Engine: ${engine} (model: ${activeModel})`,
+              `  Working Window:      ${plan.workingWindow.toLocaleString()} tokens`,
+              `  Reserve (15%):       ${plan.reserveTokens.toLocaleString()} tokens`,
+              `  Compaction Ceiling:  ${plan.compactionCeiling.toLocaleString()} tokens`,
+              `  Precompute Trigger:  ${plan.precomputeTrigger.toLocaleString()} tokens`,
+              `  Prune Protect (20%): ${plan.pruneProtectBudget.toLocaleString()} tokens`,
+              `  Prune Min Reclaim:   ${plan.pruneMinReclaim.toLocaleString()} tokens`,
+              `  Anchored Usage:      ${plan.anchoredTokens.toLocaleString()} tokens (compact=${plan.shouldCompact})`,
+            ].join("\n");
+        return { exitCode: 0, stdout: out, data: { engine, model: activeModel, ...plan } };
+      }
+      return { exitCode: 1, stdout: `Unknown context subcommand: ${sub}. Use: yoke context plan` };
+    }
+
     if (cmd === "verify") {
       const cmds = getAllFlagValues(effectiveArgv, "--cmd");
       const res = runtime.verifyWorkspace(cmds.length > 0 ? cmds : undefined);

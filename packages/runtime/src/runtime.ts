@@ -50,6 +50,8 @@ import {
   type YokerunSandboxBackend,
 } from "./sandbox-router.ts";
 import { ChatGptAuthManager } from "./chatgpt-auth.ts";
+import { CodeModeEngine, type CodeModeSetting } from "./codemode.ts";
+import { createRustBackedContextPlanner } from "./rust-context-bridge.ts";
 import { getWorkspaceDiff, revertWorkspaceFile, type WorkspaceDiffResult } from "./diff.ts";
 import { runLifecycleHooks, type HookExecutionResult } from "./hooks.ts";
 import { runWorkspaceReviewer, runWorkspaceVerification } from "./verifier.ts";
@@ -81,6 +83,7 @@ export interface RunObjectiveOptions {
   budgetUsd?: number;
   maxIterations?: number;
   confirmationPolicy?: ConfirmationPolicy;
+  codeMode?: CodeModeSetting;
   autoApprove?: boolean;
   strict?: boolean;
   signal?: AbortSignal;
@@ -129,6 +132,7 @@ export class YokerunRuntime {
   readonly provider: ProviderAdapter;
   readonly sandboxRouter: SandboxBackendRouter;
   readonly chatgptAuth: ChatGptAuthManager;
+  readonly codeMode: CodeModeEngine;
 
   private mockMode: boolean;
   private mcpBootstrapped = false;
@@ -145,8 +149,18 @@ export class YokerunRuntime {
     this.checkpointManager = new SessionCheckpointManager(this.stateStore);
     this.sandboxRouter = new SandboxBackendRouter();
     this.chatgptAuth = new ChatGptAuthManager();
+    const ctxCfg = this.config.context ?? {};
     this.contextManager = new LayeredContextManager({
       workspaceRoot: this.workspaceRoot,
+      workingCap: ctxCfg.workingCap,
+      buffer: ctxCfg.buffer,
+      reserveShare: ctxCfg.reserveShare,
+      pruneProtectShare: ctxCfg.pruneProtectShare,
+      pruneMinReclaimShare: ctxCfg.pruneMinReclaimShare,
+      protectedTools: ctxCfg.protectedTools,
+      enabled: ctxCfg.autoCompact,
+      pruneBeforeCompact: ctxCfg.pruneBeforeCompact,
+      contextPlanner: createRustBackedContextPlanner(this.workspaceRoot),
     });
     this.policyGate = new RiskPolicyGate({
       osEnforcedSandbox: this.sandboxRouter.isOsEnforced(this.config.sandbox),
@@ -205,6 +219,13 @@ export class YokerunRuntime {
         return { output: { handoffRecorded: true, length: brief.length } };
       },
     });
+    this.codeMode = new CodeModeEngine({
+      toolRouter: this.toolRouter,
+      workspaceRoot: this.workspaceRoot,
+      hooks: this.config.hooks,
+      mode: this.config.codeMode ?? "off",
+    });
+    this.codeMode.registerTools();
     this.provider =
       opts.provider ??
       createCliProviderAdapter({
@@ -459,6 +480,7 @@ export class YokerunRuntime {
   }
 
   async runObjective(opts: RunObjectiveOptions): Promise<RunObjectiveResult> {
+    if (opts.codeMode) this.codeMode.setMode(opts.codeMode);
     await this.connectConfiguredMcpServers();
 
     const session = opts.sessionId

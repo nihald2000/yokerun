@@ -8,3 +8,5 @@ export * from "./runtime.ts";
 export * from "./sandbox-router.ts";
 export * from "./verifier.ts";
 export * from "./worktree.ts";
+export * from "./codemode.ts";
+export * from "./rust-context-bridge.ts";

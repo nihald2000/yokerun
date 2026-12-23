@@ -4,6 +4,7 @@ import path from "node:path";
 import type { ConfirmationPolicy, RunMode } from "@yokerun/sdk";
 import type { Endpoint, ModelProfile } from "@yokerun/core";
 import { CHATGPT_AUTH_DEFAULTS, ChatGptAuthManager } from "./chatgpt-auth.ts";
+import type { CodeModeSetting } from "./codemode.ts";
 import type { LifecycleHooksConfig } from "./hooks.ts";
 import type { YokerunSandboxBackend } from "./sandbox-router.ts";
 
@@ -13,6 +14,17 @@ export interface McpServerEntry {
   url?: string;
   headers?: Record<string, string>;
   env?: Record<string, string>;
+}
+
+export interface YokerunContextConfig {
+  workingCap?: number;
+  buffer?: number | string;
+  reserveShare?: number;
+  pruneProtectShare?: number;
+  pruneMinReclaimShare?: number;
+  protectedTools?: string[];
+  autoCompact?: boolean;
+  pruneBeforeCompact?: boolean;
 }
 
 export interface YokerunConfig {
@@ -33,6 +45,8 @@ export interface YokerunConfig {
   >;
   mcpServers?: Record<string, McpServerEntry>;
   hooks?: LifecycleHooksConfig;
+  codeMode?: CodeModeSetting;
+  context?: YokerunContextConfig;
 }
 
 export const DEFAULT_YOKERUN_CONFIG: YokerunConfig = {
@@ -79,6 +93,10 @@ export function loadYokerunConfig(workspaceRoot: string, overrides?: Partial<Yok
     if (m === "chat" || m === "task" || m === "long_task" || m === "ask") {
       envCfg.mode = m;
     }
+  }
+  if (process.env.YOKERUN_CODE_MODE?.trim()) {
+    const cm = process.env.YOKERUN_CODE_MODE.trim().toLowerCase();
+    if (cm === "off" || cm === "mcp" || cm === "all") envCfg.codeMode = cm;
   }
   if (process.env.YOKERUN_BUDGET_USD?.trim()) {
     const parsed = Number.parseFloat(process.env.YOKERUN_BUDGET_USD);

@@ -1,7 +1,9 @@
-//! Experimental command executor. It is NOT a replacement for packages/sandboxd: it has no file
-//! API, no persistent shell sessions, no background processes, no checkpoints and no network policy.
+//! Experimental command executor and native Rust context budgeting engine for Yokerun.
 //!
-//! Environment:
+//! Subcommands:
+//!   yokerun-sandboxd context-plan     reads ContextPlanRequest JSON on stdin, emits ContextPlanResponse JSON on stdout
+//!
+//! Daemon Environment:
 //!   YOKERUN_SESSION_KEY               required, at least 16 characters; sent by clients as `X-Session-Key`
 //!   YOKERUN_WORKSPACE_ROOT            default /workspace; must exist
 //!   YOKERUN_SANDBOXD_HOST / PORT      default 127.0.0.1 / 8080 (PORT=0 picks a free port)
@@ -13,9 +15,11 @@
 
 mod app;
 mod confine;
+mod context_engine;
 mod exec;
 
 use std::{
+    io::Read,
     net::TcpListener,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -33,7 +37,25 @@ fn parse_run_as(value: &str) -> Result<(u32, u32), String> {
     Ok((parse(uid)?, parse(gid)?))
 }
 
+fn run_context_plan_cli() -> ExitCode {
+    let mut raw = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut raw) {
+        return fail(format!("failed to read stdin: {err}"));
+    }
+    match context_engine::plan_from_json(&raw) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail(err),
+    }
+}
+
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("context-plan") {
+        return run_context_plan_cli();
+    }
+
     tracing_subscriber::fmt().with_writer(std::io::stderr).init();
 
     let Ok(session_key) = std::env::var("YOKERUN_SESSION_KEY") else {

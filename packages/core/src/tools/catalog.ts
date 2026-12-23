@@ -34,7 +34,7 @@ const DOC_INTENT = /\b(doc|docx|word|pdf|excel|xlsx|spreadsheet|workbook|csv|ppt
 
 export function selectTools(state: RunState, all: RegisteredTool[]): RegisteredTool[] {
   if (state.mode === "ask" || state.mode === "chat") {
-    const allowed = new Set<string>(READ_TOOL_NAMES);
+    const allowed = new Set<string>([...READ_TOOL_NAMES, "codemode_search"]);
     return all.filter((tool) => allowed.has(tool.name));
   }
   const web = state.webTools === true || WEB_INTENT.test(state.initialPrompt ?? "");
@@ -46,6 +46,8 @@ export function selectTools(state: RunState, all: RegisteredTool[]): RegisteredT
     ...(web ? WEB_TOOL_NAMES : []),
     ...(docs ? DOC_TOOL_NAMES : []),
     "load_tools",
+    "codemode_search",
+    "codemode_execute",
   ]);
   return all.filter((tool) => allowed.has(tool.name)
     || (state.loadedGroups?.includes("mcp") && tool.source === "mcp")
@@ -445,6 +447,8 @@ export class StandardToolRouter implements ToolRouter {
   readonly skillsRegistry: SkillsRegistry;
   readonly mcpManager: McpClientManager;
   private tools = new Map<string, RegisteredTool>();
+  private customTools = new Map<string, RegisteredTool>();
+  private codeMode: "off" | "mcp" | "all" = "off";
   private opts: SandboxToolRouterOptions;
   private localFallbackProvider = new LocalSandboxProvider();
   private localFallbackHandles = new Map<string, Promise<{ id: string }>>();
@@ -458,6 +462,25 @@ export class StandardToolRouter implements ToolRouter {
     }
     for (const tool of this.skillsRegistry.buildTools()) this.tools.set(tool.name, tool);
     for (const tool of this.mcpManager.buildTools()) this.tools.set(tool.name, tool);
+    for (const tool of this.customTools.values()) this.tools.set(tool.name, tool);
+  }
+
+  registerCustomTool(tool: RegisteredTool): void {
+    this.customTools.set(tool.name, tool);
+    this.tools.set(tool.name, tool);
+  }
+
+  unregisterCustomTool(name: string): void {
+    this.customTools.delete(name);
+    this.tools.delete(name);
+  }
+
+  setCodeMode(mode: "off" | "mcp" | "all"): void {
+    this.codeMode = mode;
+  }
+
+  getCodeMode(): "off" | "mcp" | "all" {
+    return this.codeMode;
   }
 
   private refreshMcpTools(): void {
@@ -473,9 +496,34 @@ export class StandardToolRouter implements ToolRouter {
     const isReadOnlyPhase = state.phase === "planning" || state.agent === "plan" || state.agent === "explore";
     const isAskMode = state.mode === "ask";
 
+    const codeModeCoreKeep = new Set([
+      "codemode_search",
+      "codemode_execute",
+      "ask_user",
+      "todo_write",
+      "update_plan",
+      "verify",
+      "read_file",
+      "edit",
+      "write_file",
+      "apply_patch",
+      "bash",
+      "list",
+      "glob",
+      "search",
+    ]);
     return selected
       .filter((t) => {
         if (isAskMode && !t.readOnly && t.name !== "ask_user") {
+          return false;
+        }
+        if (this.codeMode === "mcp" && t.name.startsWith("mcp__")) {
+          return false;
+        }
+        if (this.codeMode === "all" && !codeModeCoreKeep.has(t.name)) {
+          return false;
+        }
+        if (this.codeMode === "off" && (t.name === "codemode_search" || t.name === "codemode_execute")) {
           return false;
         }
         return true;

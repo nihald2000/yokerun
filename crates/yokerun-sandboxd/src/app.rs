@@ -1,5 +1,6 @@
 //! HTTP surface. Routes and the `X-Session-Key` header follow packages/sandboxd where they overlap.
 
+use crate::context_engine::{self, ContextPlanRequest};
 use crate::exec::{self, Event, Job};
 use axum::{
     body::Body,
@@ -48,12 +49,18 @@ pub fn router(state: State_) -> Router {
     let protected = Router::new()
         .route("/exec", post(exec_buffered))
         .route("/exec/stream", post(exec_stream))
+        .route("/context/plan", post(context_plan_handler))
         .layer(middleware::from_fn_with_state(state.clone(), require_key))
         .layer(DefaultBodyLimit::max(MAX_COMMAND_BYTES + 4096));
     Router::new()
         .route("/health", get(health))
         .merge(protected)
         .with_state(state)
+}
+
+async fn context_plan_handler(Json(request): Json<ContextPlanRequest>) -> Response {
+    let plan = context_engine::plan_context(&request);
+    (StatusCode::OK, Json(plan)).into_response()
 }
 
 fn error(status: StatusCode, message: &str) -> Response {

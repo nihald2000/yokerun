@@ -14,11 +14,26 @@ import type {
 } from "../agent/deps.ts";
 import { resolveModelProfile } from "../provider/profiles.ts";
 import { renderAttemptDigests } from "./folding.ts";
+import {
+  parseBufferSetting,
+  planContextBudget,
+  resolveWorkingWindow,
+  type ContextPlannerFn,
+  type ToolOutputBudgetItem,
+} from "./budget.ts";
 
 export const OVERFLOW_SHRINK_RATIOS: readonly number[] = [0.85, 0.7, 0.5, 0.35] as const;
 
 export interface ContextEngineeringConfig {
   contextWindow?: number;
+  workingCap?: number;
+  buffer?: number | string;
+  reserveShare?: number;
+  pruneProtectShare?: number;
+  pruneMinReclaimShare?: number;
+  protectedTools?: string[];
+  pruneBeforeCompact?: boolean;
+  contextPlanner?: ContextPlannerFn;
   clearAfterTurns?: number; // default 6
   keepErrorTurns?: number; // default 3
   recitationEveryTurns?: number; // default 8
@@ -64,6 +79,7 @@ export class LayeredContextManager implements ContextManager {
   private backgroundFailures = 0;
   private loadedInstructionDirs = new Set<string>();
   private cachedInstructions: string[] = [];
+  private measuredAnchor: { modelId: string; totalTokens: number; messageCount: number } | null = null;
 
   constructor(cfg?: ContextEngineeringConfig) {
     this.cfg = cfg ?? {};
@@ -75,21 +91,55 @@ export class LayeredContextManager implements ContextManager {
     return { ...this.cfg, ...defined };
   }
 
+  recordMeasuredUsage(modelId: string, usage: { inputTokens?: number; outputTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number; reasoningTokens?: number }, messageCount: number): void {
+    const total =
+      Math.max(0, usage.inputTokens ?? 0) +
+      Math.max(0, usage.cacheReadTokens ?? 0) +
+      Math.max(0, usage.cacheWriteTokens ?? 0) +
+      Math.max(0, usage.outputTokens ?? 0) +
+      Math.max(0, usage.reasoningTokens ?? 0);
+    if (total > 0) {
+      this.measuredAnchor = { modelId, totalTokens: total, messageCount: Math.max(0, messageCount) };
+    }
+  }
+
+  estimateAnchoredTokens(modelId: string, promptForEstimate: string, messages: Message[]): number {
+    const anchor = this.measuredAnchor;
+    if (!anchor || anchor.modelId !== modelId || anchor.messageCount > messages.length) {
+      return this.estimateTranscriptTokens(promptForEstimate, messages);
+    }
+    const deltaMessages = messages.slice(anchor.messageCount);
+    const deltaTokens = deltaMessages.reduce((sum, m) => sum + this.estimateMessageTokens(m), 0);
+    return anchor.totalTokens + deltaTokens;
+  }
+
   resolveContextWindow(modelId: string, state?: { model?: string }): number {
     const cfg = this.resolveEffectiveConfig(state ?? { model: modelId });
-    const profileWindow = cfg.contextWindow ?? resolveModelProfile(modelId).contextWindow;
+    const profile = resolveModelProfile(modelId);
+    const baseWindow = resolveWorkingWindow({
+      contextWindow: cfg.contextWindow ?? profile.contextWindow,
+      inputLimit: profile.inputLimit,
+      workingCap: cfg.workingCap ?? cfg.maxSessionContextTokens,
+    });
     const rawEnvCap = process.env.YOKERUN_CONTEXT_BUDGET_TOKENS;
     const envCap = rawEnvCap?.trim() ? Number(rawEnvCap) : undefined;
-    const caps = [profileWindow, envCap, cfg.maxSessionContextTokens]
+    const caps = [baseWindow, envCap]
       .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
     return Math.max(4_000, Math.floor(Math.min(...caps)));
   }
 
-  getReserveTokens(contextWindow: number): number {
-    return Math.min(
-      Math.floor(contextWindow * 0.75),
-      Math.max(16_000, Math.floor(contextWindow * 0.15))
-    );
+  getReserveTokens(contextWindow: number, effCfg: Partial<ContextEngineeringConfig> = this.cfg): number {
+    const parsedBuffer = parseBufferSetting(effCfg.buffer);
+    const planner = effCfg.contextPlanner ?? planContextBudget;
+    const plan = planner({
+      limits: { contextWindow },
+      options: {
+        reserveShare: effCfg.reserveShare,
+        bufferTokens: parsedBuffer.bufferTokens,
+        bufferPercent: parsedBuffer.bufferPercent,
+      },
+    });
+    return plan.reserveTokens;
   }
 
   getTriggerTokens(contextWindow: number, effCfg: Partial<ContextEngineeringConfig> = this.cfg): number {
@@ -99,7 +149,83 @@ export class LayeredContextManager implements ContextManager {
     if (typeof effCfg.triggerAt === "number" && effCfg.triggerAt >= 0.5 && effCfg.triggerAt <= 0.95) {
       return Math.max(4_000, Math.floor(contextWindow * effCfg.triggerAt));
     }
-    return Math.max(4_000, contextWindow - this.getReserveTokens(contextWindow));
+    return Math.max(4_000, contextWindow - this.getReserveTokens(contextWindow, effCfg));
+  }
+
+  /**
+   * Window-proportional, tool-class-aware pruning powered by Rust `context-plan`
+   * (when available) or the identical pure-TS `planContextBudget` planner.
+   */
+  pruneToolOutputsByBudget(
+    messages: Message[],
+    workingWindow: number,
+    effCfg: Partial<ContextEngineeringConfig> = this.cfg,
+    forcePreCompaction = false
+  ): { messages: Message[]; prunedCallIds: string[]; reclaimedTokens: number } {
+    const items: ToolOutputBudgetItem[] = [];
+    for (const msg of messages) {
+      for (const part of msg.parts) {
+        if (part.type !== "tool" || part.state !== "completed") continue;
+        const outStr = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+        const alreadyCleared = outStr.startsWith("[cleared") || outStr.startsWith("[Old tool result");
+        items.push({
+          callId: part.callId,
+          tool: part.tool,
+          tokens: Math.ceil(outStr.length / 4),
+          isError: Boolean(part.error),
+          alreadyCleared,
+        });
+      }
+    }
+    if (items.length === 0) {
+      return { messages, prunedCallIds: [], reclaimedTokens: 0 };
+    }
+    const parsedBuffer = parseBufferSetting(effCfg.buffer);
+    const planner = effCfg.contextPlanner ?? planContextBudget;
+    const plan = planner({
+      limits: { contextWindow: workingWindow },
+      options: {
+        reserveShare: effCfg.reserveShare,
+        bufferTokens: parsedBuffer.bufferTokens,
+        bufferPercent: parsedBuffer.bufferPercent,
+        pruneProtectShare: effCfg.pruneProtectShare,
+        pruneMinReclaimShare: effCfg.pruneMinReclaimShare,
+        protectedTools: effCfg.protectedTools,
+        forcePreCompaction,
+      },
+      toolOutputs: items,
+    });
+    if (!plan.pruneApplied || plan.pruneCallIds.length === 0) {
+      return { messages, prunedCallIds: [], reclaimedTokens: 0 };
+    }
+    const toPrune = new Set(plan.pruneCallIds);
+    const workspaceRoot = effCfg.workspaceRoot ?? this.cfg.workspaceRoot;
+    const pruned = messages.map((msg) => {
+      const cloned = structuredClone(msg);
+      cloned.parts = cloned.parts.map((part) => {
+        if (part.type !== "tool" || !toPrune.has(part.callId)) return part;
+        const outStr = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+        if (outStr.startsWith("[cleared")) return part;
+        const safeCallId = part.callId.replace(/[^A-Za-z0-9_.-]/g, "_");
+        const spillRelPath = `.yokerun/outputs/${safeCallId}.txt`;
+        if (workspaceRoot && outStr) {
+          const outDir = path.join(workspaceRoot, ".yokerun", "outputs");
+          fs.mkdirSync(outDir, { recursive: true });
+          const fullPath = path.join(outDir, `${safeCallId}.txt`);
+          if (!fs.existsSync(fullPath)) fs.writeFileSync(fullPath, outStr, "utf8");
+        }
+        return {
+          ...part,
+          output: `[cleared ${part.tool}: ${outStr.split("\n").length} lines - full output at ${spillRelPath}]`,
+        };
+      });
+      return cloned;
+    });
+    return {
+      messages: pruned,
+      prunedCallIds: plan.pruneCallIds,
+      reclaimedTokens: plan.reclaimedTokens,
+    };
   }
 
   estimateMessageTokens(msg: Message): number {
@@ -596,7 +722,8 @@ export class LayeredContextManager implements ContextManager {
     let llmCustomBody: string | null = null;
     if (this.cfg.summarizer) {
       try {
-        const shortened = this.shortenTranscriptForSummarizer(messagesToCompact, 24_000);
+        const summaryMaxChars = Math.max(16_000, Math.min(240_000, Math.floor(this.resolveContextWindow(state.model, state) * 0.5 * 4)));
+        const shortened = this.shortenTranscriptForSummarizer(messagesToCompact, summaryMaxChars);
         llmCustomBody = await this.cfg.summarizer(shortened, state);
       } catch {
         // Fall back to deterministic structured template so offline/mock mode always works (§7 E.4)
@@ -741,9 +868,7 @@ export class LayeredContextManager implements ContextManager {
     const effCfg = this.resolveEffectiveConfig(state);
     const contextWindow = this.resolveContextWindow(state.model, state);
     const triggerTokens = this.getTriggerTokens(contextWindow, effCfg);
-    const defaultKeepRecent = contextWindow <= 32_000
-      ? Math.min(12_000, Math.floor(contextWindow * 0.35))
-      : Math.min(48_000, Math.max(20_000, Math.floor(contextWindow * 0.2)));
+    const defaultKeepRecent = Math.floor(contextWindow * 0.2);
     const keepRecentTokens = Math.min(
       Math.floor(contextWindow * 0.45),
       effCfg.keepRecentTokens ?? defaultKeepRecent
@@ -765,9 +890,17 @@ export class LayeredContextManager implements ContextManager {
     // Token estimates cover everything sent ahead of the transcript.
     const promptForEstimate = volatileContext ? `${systemPrompt}\n\n${volatileContext}` : systemPrompt;
 
-    // Layer 2: Clear old tool outputs first (cheapest defense)
-    let workingMessages = this.clearOldToolResults(rawMessages, this.cfg.workspaceRoot);
-    let estimatedTokens = this.estimateTranscriptTokens(promptForEstimate, workingMessages);
+    // Layer 2: Window-proportional, tool-class-aware budget pruning first (scales from 32k to 1M+)
+    const budgetPrune = this.pruneToolOutputsByBudget(rawMessages, contextWindow, effCfg, false);
+    let workingMessages = budgetPrune.messages;
+    // Also apply legacy turn-based clearing only if user explicitly configured clearAfterTurns
+    if (typeof effCfg.clearAfterTurns === "number") {
+      workingMessages = this.clearOldToolResults(workingMessages, this.cfg.workspaceRoot);
+    }
+    let estimatedTokens = this.estimateAnchoredTokens(state.model, promptForEstimate, workingMessages);
+    if (budgetPrune.reclaimedTokens > 0) {
+      estimatedTokens = Math.max(0, estimatedTokens - budgetPrune.reclaimedTokens);
+    }
 
     // Background precomputation when usage passes 85% of trigger (§7 E.4)
     const rawPrecompute = Math.floor(triggerTokens * (effCfg.precomputeThresholdRatio ?? 0.85));
@@ -810,6 +943,11 @@ export class LayeredContextManager implements ContextManager {
       estimatedTokens >= triggerTokens ||
       (typeof effCfg.maxMessages === "number" && effCfg.maxMessages >= 4 && workingMessages.length > effCfg.maxMessages)
     )) {
+      // Pre-compaction pruning strips bulky raw tool outputs so the summarizer never overflows
+      if (effCfg.pruneBeforeCompact !== false) {
+        const prePrune = this.pruneToolOutputsByBudget(workingMessages, contextWindow, effCfg, true);
+        workingMessages = prePrune.messages;
+      }
       const { head, tail, pinned } = this.splitHeadAndVerbatimTail(workingMessages, keepRecentTokens, effCfg);
       if (head.length > 0) {
         let compactionPart: CompactionPart;

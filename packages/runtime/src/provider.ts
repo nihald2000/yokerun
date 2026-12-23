@@ -1,6 +1,8 @@
 import {
   createHttpTransport,
   ModelAgnosticProviderAdapter,
+  registerMeasuredProfile,
+  resolveModelProfile,
   type CacheMetricsEvent,
   type ModelProfile,
   type ProviderAdapter,
@@ -82,4 +84,98 @@ export function createCliProviderAdapter(opts: CliProviderOptions): ProviderAdap
       return httpTransport(payload, profile, transportOpts);
     },
   });
+}
+
+export interface DiscoveredContextLimits {
+  modelId: string;
+  contextWindow?: number;
+  inputLimit?: number;
+  maxOutputTokens?: number;
+  source: string;
+}
+
+function firstPositiveNumber(...values: unknown[]): number | undefined {
+  for (const v of values) {
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return Math.floor(v);
+  }
+  return undefined;
+}
+
+/**
+ * Dynamically discovers a model's live context/input token limits from the provider's
+ * `/models` metadata endpoint (OpenAI-compatible / OpenRouter / Gemini) or Ollama `/api/show`,
+ * and registers the measured limits via `registerMeasuredProfile` so Yokerun never hardcodes
+ * input token limits for 200k, 400k, 1M, or 2M+ models.
+ */
+export async function discoverModelContextLimits(opts: {
+  baseUrl: string;
+  apiKey?: string;
+  modelId: string;
+  upstreamModel?: string;
+  timeoutMs?: number;
+}): Promise<DiscoveredContextLimits | null> {
+  const base = opts.baseUrl.replace(/\/+$/, "");
+  const target = (opts.upstreamModel ?? opts.modelId.replace(/^[^/]+\//, "")).trim();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (opts.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 4_000);
+  try {
+    const res = await fetch(`${base}/models`, { headers, signal: controller.signal });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { data?: Array<Record<string, unknown>>; models?: Array<Record<string, unknown>> };
+    const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+    const match = list.find((m) => {
+      const id = String(m.id ?? m.name ?? "");
+      return id === target || id === opts.modelId || id.endsWith(`/${target}`);
+    });
+    if (!match) return null;
+    const topProvider = (match.top_provider && typeof match.top_provider === "object"
+      ? (match.top_provider as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+    const limits = (match.limits && typeof match.limits === "object"
+      ? (match.limits as Record<string, unknown>)
+      : {}) as Record<string, unknown>;
+
+    const contextWindow = firstPositiveNumber(
+      topProvider.context_length,
+      match.context_length,
+      match.context_window,
+      limits.context,
+      match.inputTokenLimit,
+      match.input_token_limit
+    );
+    const inputLimit = firstPositiveNumber(
+      match.max_input_tokens,
+      match.input_token_limit,
+      match.inputTokenLimit,
+      limits.input
+    );
+    const maxOutputTokens = firstPositiveNumber(
+      topProvider.max_completion_tokens,
+      match.max_output_tokens,
+      match.outputTokenLimit,
+      limits.output
+    );
+
+    if (!contextWindow && !inputLimit) return null;
+    const existing = resolveModelProfile(opts.modelId);
+    registerMeasuredProfile(opts.modelId, {
+      ...existing,
+      contextWindow: contextWindow ?? existing.contextWindow,
+      inputLimit: inputLimit ?? existing.inputLimit,
+      maxOutputTokens: maxOutputTokens ?? existing.maxOutputTokens,
+    });
+    return {
+      modelId: opts.modelId,
+      contextWindow,
+      inputLimit,
+      maxOutputTokens,
+      source: `${base}/models`,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
