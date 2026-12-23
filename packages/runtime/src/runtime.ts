@@ -1,3 +1,4 @@
+import { execSync } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
 import type {
@@ -206,7 +207,39 @@ export class YokerunRuntime {
       onReasoningDelta: (_tenantId, _sessionId, _messageId, delta) => {
         opts?.onReasoningDelta?.(delta);
       },
+      onCreateCheckpoint: async (state, message, automatic) => {
+        return this.createGitCheckpoint(state.sessionId, message, automatic);
+      },
     };
+  }
+
+  async createGitCheckpoint(sessionId: string, message: string, automatic = true): Promise<CheckpointInfo | null> {
+    try {
+      const sha = execSync("git rev-parse HEAD", {
+        cwd: this.workspaceRoot,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString("utf8")
+        .trim();
+      if (!sha) return null;
+      const cp: CheckpointInfo = {
+        sha,
+        message,
+        createdAt: Date.now(),
+        automatic,
+      };
+      await this.stateStore.saveCheckpointInfo(LOCAL_TENANT_ID, sessionId, cp);
+      return cp;
+    } catch {
+      return null;
+    }
+  }
+
+  async getLatestSession(): Promise<Session | null> {
+    const sessions = await this.listSessions(50);
+    if (sessions.length === 0) return null;
+    sessions.sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+    return sessions[0] ?? null;
   }
 
   async createSession(params?: {
@@ -335,6 +368,9 @@ export class YokerunRuntime {
     });
 
     await this.saveRunSnapshot(state);
+    if (mode === "task" || mode === "long_task") {
+      await this.createGitCheckpoint(session.id, `Pre-run checkpoint: ${opts.objective.slice(0, 48)}`, true);
+    }
     const collectedEvents: YokerunEvent[] = [];
 
     try {

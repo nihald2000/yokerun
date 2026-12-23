@@ -1,4 +1,5 @@
-import readline from "node:readline/promises";
+import readline from "node:readline";
+import readlinePromises from "node:readline/promises";
 import type { PermissionReply, PermissionRequest } from "@yokerun/sdk";
 import type { EventEnvelope, PendingQuestion, RunState } from "@yokerun/core";
 
@@ -7,6 +8,11 @@ export interface TerminalIO {
   stderr: (chunk: string) => void;
   isTTY: boolean;
   promptLine?: (question: string) => Promise<string>;
+  /** Persistent line reader for multi-turn REPLs (works for both TTY and piped stdin). */
+  createReplReader?: () => {
+    question(prompt: string): Promise<string | null>;
+    close(): void;
+  };
 }
 
 export function createProcessIO(): TerminalIO {
@@ -15,7 +21,7 @@ export function createProcessIO(): TerminalIO {
     stderr: (chunk) => process.stderr.write(chunk),
     isTTY: Boolean(process.stdout.isTTY && process.stdin.isTTY),
     promptLine: async (question: string) => {
-      const rl = readline.createInterface({
+      const rl = readlinePromises.createInterface({
         input: process.stdin,
         output: process.stderr,
       });
@@ -24,6 +30,52 @@ export function createProcessIO(): TerminalIO {
       } finally {
         rl.close();
       }
+    },
+    createReplReader: () => {
+      const isTTY = Boolean(process.stdin.isTTY);
+      const rl = readline.createInterface({
+        input: process.stdin,
+        output: isTTY ? process.stderr : undefined,
+        terminal: isTTY,
+      });
+      const queue: string[] = [];
+      let closed = false;
+      let waiting: ((val: string | null) => void) | null = null;
+
+      rl.on("line", (line) => {
+        if (waiting) {
+          const resolve = waiting;
+          waiting = null;
+          resolve(line);
+        } else {
+          queue.push(line);
+        }
+      });
+      rl.on("close", () => {
+        closed = true;
+        if (waiting) {
+          const resolve = waiting;
+          waiting = null;
+          resolve(null);
+        }
+      });
+
+      return {
+        question(prompt: string): Promise<string | null> {
+          if (queue.length > 0) {
+            if (isTTY) process.stderr.write(prompt);
+            return Promise.resolve(queue.shift()!);
+          }
+          if (closed) return Promise.resolve(null);
+          if (isTTY) process.stderr.write(prompt);
+          return new Promise<string | null>((resolve) => {
+            waiting = resolve;
+          });
+        },
+        close() {
+          rl.close();
+        },
+      };
     },
   };
 }
@@ -36,6 +88,7 @@ export function fmt(io: TerminalIO, code: string, text: string): string {
 
 export function createEventRenderer(io: TerminalIO, opts: { json: boolean; showReasoning?: boolean }) {
   let streamedAnyText = false;
+  const seenToolStates = new Map<string, string>();
 
   return {
     onTextDelta(delta: string) {
@@ -52,29 +105,69 @@ export function createEventRenderer(io: TerminalIO, opts: { json: boolean; showR
         io.stdout(JSON.stringify(envelope) + "\n");
         return;
       }
-      const ev = envelope.event as any;
+      const ev = envelope.event;
       if (!ev || typeof ev !== "object") return;
       switch (ev.type) {
         case "run.phase":
-        case "run.phase_changed":
-          io.stderr(fmt(io, "36", `\n[yokerun] phase -> ${ev.phase ?? ev.to ?? "unknown"}\n`));
+          io.stderr(fmt(io, "36", `\n[yokerun] phase -> ${ev.phase}\n`));
           break;
-        case "tool.started":
-        case "tool.call":
-          io.stderr(fmt(io, "33", `\n[tool] ${ev.tool ?? ev.name ?? "tool"} running...\n`));
+        case "message.updated": {
+          for (const part of ev.message.parts) {
+            if (part.type !== "tool") continue;
+            const prev = seenToolStates.get(part.callId);
+            if (prev !== part.state) {
+              seenToolStates.set(part.callId, part.state);
+              if (part.state === "running" || part.state === "pending") {
+                io.stderr(fmt(io, "33", `\n[tool] ${part.tool} running...\n`));
+              } else if (part.state === "completed") {
+                io.stderr(fmt(io, "32", `[tool] ${part.tool} done\n`));
+              } else if (part.state === "error") {
+                io.stderr(fmt(io, "31", `[tool] ${part.tool} error${part.error ? `: ${part.error}` : ""}\n`));
+              }
+            }
+          }
           break;
-        case "tool.completed":
-        case "tool.result":
+        }
+        case "part.updated": {
+          const part = ev.part;
+          if (part.type === "tool") {
+            const prev = seenToolStates.get(part.callId);
+            if (prev !== part.state) {
+              seenToolStates.set(part.callId, part.state);
+              if (part.state === "running" || part.state === "pending") {
+                io.stderr(fmt(io, "33", `\n[tool] ${part.tool} running...\n`));
+              } else if (part.state === "completed") {
+                io.stderr(fmt(io, "32", `[tool] ${part.tool} done\n`));
+              } else if (part.state === "error") {
+                io.stderr(fmt(io, "31", `[tool] ${part.tool} error${part.error ? `: ${part.error}` : ""}\n`));
+              }
+            }
+          }
+          break;
+        }
+        case "permission.asked":
           io.stderr(
             fmt(
               io,
-              ev.error ? "31" : "32",
-              `[tool] ${ev.tool ?? ev.name ?? "tool"} ${ev.error ? `error: ${ev.error}` : "done"}\n`
+              "35",
+              `\n[policy] approval required for ${ev.request.permission} (risk: ${ev.request.risk ?? "unknown"})\n`
             )
           );
           break;
-        case "permission.requested":
-          io.stderr(fmt(io, "35", `\n[policy] approval required for ${ev.request?.permission ?? "tool"}\n`));
+        case "permission.replied":
+          io.stderr(
+            fmt(
+              io,
+              ev.reply === "reject" ? "31" : "32",
+              `[policy] decision -> ${ev.reply ?? "unknown"}\n`
+            )
+          );
+          break;
+        case "checkpoint.created":
+          io.stderr(fmt(io, "34", `[checkpoint] ${ev.checkpoint.sha.slice(0, 10)} ${ev.checkpoint.message}\n`));
+          break;
+        case "run.error":
+          io.stderr(fmt(io, "31", `[error] ${ev.message ?? ev.error?.message ?? "run error"}\n`));
           break;
         default:
           break;

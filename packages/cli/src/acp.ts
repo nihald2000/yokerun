@@ -9,8 +9,8 @@ interface JsonRpcRequest {
 }
 
 /**
- * Native stdio JSON-RPC 2.0 Agent Client Protocol (ACP) adapter.
- * Lets editors (Zed, Neovim, VS Code) drive Yokerun over stdin/stdout with zero HTTP server.
+ * Native stdio JSON-RPC 2.0 Agent Client Protocol (ACP v1) adapter.
+ * Lets editors (Zed, JetBrains, Neovim, VS Code) drive Yokerun over stdin/stdout with zero HTTP server.
  */
 export async function runAcpStdioServer(
   runtime: YokerunRuntime,
@@ -46,9 +46,10 @@ export async function runAcpStdioServer(
         send({
           id,
           result: {
-            protocolVersion: "2026-01",
+            protocolVersion: 1,
             agentInfo: { name: "yokerun", version: "1.0.0" },
-            capabilities: {
+            agentCapabilities: {
+              loadSession: true,
               streaming: true,
               checkpoints: true,
               sandboxes: ["local", "srt-local", "docker", "modal"],
@@ -62,15 +63,36 @@ export async function runAcpStdioServer(
         const params = msg.params ?? {};
         const session = await runtime.createSession({
           title: typeof params.title === "string" ? params.title : "ACP Session",
-          model: typeof params.model === "string" ? params.model : undefined,
+          model: typeof params.model === "string" ? params.model : opts?.mock ? "mock/demo" : undefined,
         });
         send({ id, result: { sessionId: session.id, model: session.model } });
         continue;
       }
 
+      if (msg.method === "session/load") {
+        const sessionId = typeof msg.params?.sessionId === "string" ? msg.params.sessionId : "";
+        const session = sessionId ? await runtime.getSession(sessionId) : null;
+        if (!session) {
+          send({ id, error: { code: -32602, message: `Session not found: ${sessionId}` } });
+          continue;
+        }
+        const messages = await runtime.getMessages(session.id);
+        for (const m of messages) {
+          const text = m.parts
+            .filter((p): p is { type: "text"; text: string } => p.type === "text")
+            .map((p) => p.text)
+            .join("");
+          send({
+            method: "session/update",
+            params: { sessionId: session.id, type: "history_message", role: m.info.role, text },
+          });
+        }
+        send({ id, result: { sessionId: session.id, messageCount: messages.length } });
+        continue;
+      }
+
       if (msg.method === "session/prompt") {
         const params = msg.params ?? {};
-        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
         const text =
           typeof params.text === "string"
             ? params.text
@@ -81,8 +103,22 @@ export async function runAcpStdioServer(
           send({ id, error: { code: -32602, message: "Missing prompt text" } });
           continue;
         }
+
+        // Resolve/create session BEFORE streaming deltas so session/update never has an empty sessionId.
+        const requestedSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        const session = requestedSessionId
+          ? (await runtime.getSession(requestedSessionId)) ??
+            (await runtime.createSession({
+              title: text.slice(0, 64),
+              model: typeof params.model === "string" ? params.model : opts?.mock ? "mock/demo" : undefined,
+            }))
+          : await runtime.createSession({
+              title: text.slice(0, 64),
+              model: typeof params.model === "string" ? params.model : opts?.mock ? "mock/demo" : undefined,
+            });
+
         const res = await runtime.runObjective({
-          sessionId,
+          sessionId: session.id,
           objective: text,
           model: typeof params.model === "string" ? params.model : opts?.mock ? "mock/demo" : undefined,
           autoApprove: params.autoApprove === true,
@@ -90,7 +126,7 @@ export async function runAcpStdioServer(
           onTextDelta: (delta) => {
             send({
               method: "session/update",
-              params: { sessionId: sessionId ?? "", type: "text_delta", text: delta },
+              params: { sessionId: session.id, type: "text_delta", text: delta },
             });
           },
         });
@@ -108,10 +144,10 @@ export async function runAcpStdioServer(
         continue;
       }
 
-      if (msg.method === "session/cancel") {
+      if (msg.method === "session/cancel" || msg.method === "session/close") {
         const runId = typeof msg.params?.runId === "string" ? msg.params.runId : "";
         const cancelled = runId ? await runtime.cancelRun(runId) : null;
-        send({ id, result: { cancelled: Boolean(cancelled) } });
+        send({ id, result: { cancelled: Boolean(cancelled), closed: msg.method === "session/close" } });
         continue;
       }
 

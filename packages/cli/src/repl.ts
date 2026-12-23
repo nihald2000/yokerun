@@ -20,7 +20,7 @@ export async function runInteractiveRepl(
   io: TerminalIO,
   opts: ReplOptions = {}
 ): Promise<number> {
-  if (!io.promptLine) {
+  if (!io.createReplReader && !io.promptLine) {
     io.stderr("Interactive chat requires a terminal input stream.\n");
     return 1;
   }
@@ -40,95 +40,104 @@ export async function runInteractiveRepl(
     ) + fmt(io, "2", "Type a prompt or /help for commands. /exit to quit.\n\n")
   );
 
-  while (true) {
-    let line: string;
-    try {
-      line = (await io.promptLine(fmt(io, "32;1", "yoke> "))).trim();
-    } catch {
-      break;
-    }
-
-    if (!line) continue;
-    if (line === "/exit" || line === "/quit") break;
-
-    if (line === "/help") {
-      io.stdout(
-        [
-          "Slash commands:",
-          "  /model <provider/model>  Switch active model",
-          "  /sessions                List saved local sessions",
-          "  /checkpoints             List checkpoints for current session",
-          "  /rewind <sha>            Rewind workspace files to checkpoint",
-          "  /fork                    Fork current session",
-          "  /skills                  List loaded skills",
-          "  /exit                    Exit REPL",
-          "",
-        ].join("\n")
-      );
-      continue;
-    }
-
-    if (line.startsWith("/model ")) {
-      currentModel = line.slice("/model ".length).trim();
-      io.stdout(`Active model set to ${currentModel}\n`);
-      continue;
-    }
-
-    if (line === "/sessions") {
-      const list = await runtime.listSessions(20);
-      for (const s of list) {
-        io.stdout(`  ${s.id}  ${s.title}\n`);
+  const reader = io.createReplReader?.();
+  try {
+    while (true) {
+      let rawLine: string | null;
+      try {
+        rawLine = reader
+          ? await reader.question(fmt(io, "32;1", "yoke> "))
+          : await io.promptLine!(fmt(io, "32;1", "yoke> "));
+      } catch {
+        break;
       }
-      continue;
-    }
+      if (rawLine === null) break;
 
-    if (line === "/checkpoints") {
-      const cps = await runtime.listCheckpoints(sessionId);
-      if (cps.length === 0) io.stdout("  (no checkpoints yet)\n");
-      for (const cp of cps) {
-        io.stdout(`  ${cp.sha}  ${cp.message}\n`);
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (line === "/exit" || line === "/quit") break;
+
+      if (line === "/help") {
+        io.stdout(
+          [
+            "Slash commands:",
+            "  /model <provider/model>  Switch active model",
+            "  /sessions                List saved local sessions",
+            "  /checkpoints             List checkpoints for current session",
+            "  /rewind <sha>            Rewind workspace files to checkpoint",
+            "  /fork                    Fork current session",
+            "  /skills                  List loaded skills",
+            "  /exit                    Exit REPL",
+            "",
+          ].join("\n")
+        );
+        continue;
       }
-      continue;
-    }
 
-    if (line.startsWith("/rewind ")) {
-      const sha = line.slice("/rewind ".length).trim();
-      const res = await runtime.rewindSession(sessionId, sha, { files: true });
-      io.stdout(`Rewound to ${sha}: ${JSON.stringify(res)}\n`);
-      continue;
-    }
-
-    if (line === "/fork") {
-      const forked = await runtime.forkSession(sessionId);
-      sessionId = forked.session.id;
-      io.stdout(`Forked into new session ${sessionId}\n`);
-      continue;
-    }
-
-    if (line === "/skills") {
-      const skills = runtime.listSkills();
-      if (skills.length === 0) io.stdout("  (no skills loaded)\n");
-      for (const sk of skills) {
-        io.stdout(`  ${sk.id}  ${sk.name}\n`);
+      if (line.startsWith("/model ")) {
+        currentModel = line.slice("/model ".length).trim();
+        io.stdout(`Active model set to ${currentModel}\n`);
+        continue;
       }
-      continue;
-    }
 
-    const renderer = createEventRenderer(io, { json: false, showReasoning: opts.showReasoning });
-    const result = await runtime.runObjective({
-      sessionId,
-      objective: line,
-      model: currentModel,
-      mode: "chat",
-      autoApprove: opts.autoApprove,
-      strict: opts.strict,
-      onEvent: (ev) => renderer.onEvent(ev),
-      onTextDelta: (d) => renderer.onTextDelta(d),
-      onReasoningDelta: (d) => renderer.onReasoningDelta(d),
-      onPermissionRequest: (req) => promptPermissionInteractive(io, req),
-      onQuestion: (q) => promptQuestionInteractive(io, q),
-    });
-    renderer.finish(result.state, result.finalText);
+      if (line === "/sessions") {
+        const list = await runtime.listSessions(20);
+        for (const s of list) {
+          io.stdout(`  ${s.id}  ${s.title}\n`);
+        }
+        continue;
+      }
+
+      if (line === "/checkpoints") {
+        const cps = await runtime.listCheckpoints(sessionId);
+        if (cps.length === 0) io.stdout("  (no checkpoints yet)\n");
+        for (const cp of cps) {
+          io.stdout(`  ${cp.sha}  ${cp.message}\n`);
+        }
+        continue;
+      }
+
+      if (line.startsWith("/rewind ")) {
+        const sha = line.slice("/rewind ".length).trim();
+        const res = await runtime.rewindSession(sessionId, sha, { files: true });
+        io.stdout(`Rewound to ${sha}: ${JSON.stringify(res)}\n`);
+        continue;
+      }
+
+      if (line === "/fork") {
+        const forked = await runtime.forkSession(sessionId);
+        sessionId = forked.session.id;
+        io.stdout(`Forked into new session ${sessionId}\n`);
+        continue;
+      }
+
+      if (line === "/skills") {
+        const skills = runtime.listSkills();
+        if (skills.length === 0) io.stdout("  (no skills loaded)\n");
+        for (const sk of skills) {
+          io.stdout(`  ${sk.id}  ${sk.name}\n`);
+        }
+        continue;
+      }
+
+      const renderer = createEventRenderer(io, { json: false, showReasoning: opts.showReasoning });
+      const result = await runtime.runObjective({
+        sessionId,
+        objective: line,
+        model: currentModel,
+        mode: "chat",
+        autoApprove: opts.autoApprove,
+        strict: opts.strict,
+        onEvent: (ev) => renderer.onEvent(ev),
+        onTextDelta: (d) => renderer.onTextDelta(d),
+        onReasoningDelta: (d) => renderer.onReasoningDelta(d),
+        onPermissionRequest: (req) => promptPermissionInteractive(io, req),
+        onQuestion: (q) => promptQuestionInteractive(io, q),
+      });
+      renderer.finish(result.state, result.finalText);
+    }
+  } finally {
+    reader?.close();
   }
 
   return 0;

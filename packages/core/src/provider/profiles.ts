@@ -445,6 +445,49 @@ export function resolveModelProfile(
     };
   }
 
+  // Strip provider namespace prefix (`anthropic/`, `openai/`, `google/`) and re-check built-ins
+  const slashIdx = modelId.indexOf("/");
+  if (slashIdx !== -1) {
+    const bare = modelId.slice(slashIdx + 1);
+    if (BUILT_IN_MODEL_PROFILES[bare]) {
+      return {
+        ...BUILT_IN_MODEL_PROFILES[bare]!,
+        ...(overrides?.[modelId] ?? {}),
+      };
+    }
+  }
+  if (normalizedModelId.startsWith("anthropic/") || normalizedModelId.startsWith("claude-")) {
+    return {
+      wire: "anthropic",
+      contextWindow: 200_000,
+      maxOutputTokens: 32_000,
+      outputParam: "max_tokens",
+      toolCalling: "native",
+      streamingToolCalls: true,
+      parallelToolCalls: "supported",
+      promptCaching: "explicit",
+      reasoningField: "thinking",
+      usageInStream: true,
+      strictSchemas: false,
+      baseUrl: "https://api.anthropic.com/v1",
+      apiKeyEnv: "ANTHROPIC_API_KEY",
+      supportsVision: true,
+      ...(overrides?.[modelId] ?? {}),
+    };
+  }
+  if (normalizedModelId.startsWith("google/") || normalizedModelId.startsWith("gemini-")) {
+    return {
+      ...BUILT_IN_MODEL_PROFILES["gemini-2.5-pro"]!,
+      ...(overrides?.[modelId] ?? {}),
+    };
+  }
+  if (normalizedModelId.startsWith("openai/") || /^(gpt-4|gpt-5|o1|o3|o4)/.test(normalizedModelId)) {
+    return {
+      ...BUILT_IN_MODEL_PROFILES["gpt-4o"]!,
+      ...(overrides?.[modelId] ?? {}),
+    };
+  }
+
   // Prefix-based resolution for provider namespaces
   if (modelId.startsWith("Llama-") || modelId.startsWith("meta-llama/")) {
     return {

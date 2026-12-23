@@ -91,7 +91,12 @@ export async function runYokerunCli(
   const cwdFlag = getFlagValue(argv, "--cwd");
   const workspaceRoot = path.resolve(cwdFlag ?? ctx.cwd ?? process.cwd());
 
-  const cmd = argv[0] ?? "help";
+  // Support shorthand `yoke -p "<prompt>"` (Codex/Claude/Gemini CLI ergonomics)
+  const effectiveArgv =
+    argv[0] === "-p" || argv[0] === "--prompt"
+      ? ["run", ...argv.slice(1)]
+      : argv;
+  const cmd = effectiveArgv[0] ?? "help";
 
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     const out = isJson ? JSON.stringify({ name: "yokerun", version: VERSION }) : `yokerun ${VERSION}`;
@@ -104,7 +109,7 @@ export async function runYokerunCli(
 
   // `yoke config init|show`
   if (cmd === "config") {
-    const sub = argv[1] ?? "show";
+    const sub = effectiveArgv[1] ?? "show";
     if (sub === "init") {
       const res = initWorkspaceConfig(workspaceRoot, argv.includes("--force"));
       const out = isJson
@@ -164,9 +169,9 @@ export async function runYokerunCli(
   try {
     // `yoke model probe <id>`
     if (cmd === "model") {
-      const sub = argv[1] ?? "probe";
+      const sub = effectiveArgv[1] ?? "probe";
       if (sub === "probe") {
-        const modelId = argv[2] ?? runtime.config.model;
+        const modelId = effectiveArgv[2] ?? runtime.config.model;
         const profile = await runtime.probeModel(modelId);
         const out = isJson
           ? JSON.stringify({ modelId, profile }, null, 2)
@@ -184,7 +189,7 @@ export async function runYokerunCli(
 
     // `yoke eval [suite]`
     if (cmd === "eval") {
-      const suiteArg = argv[1];
+      const suiteArg = effectiveArgv[1];
       const suiteName =
         suiteArg === "long-horizon" || suiteArg === "model-compat" ? suiteArg : "smoke-20";
       const kStr = getFlagValue(argv, "--k");
@@ -211,15 +216,15 @@ export async function runYokerunCli(
 
     // `yoke runs [ls|show|cancel <id>]`
     if (cmd === "runs") {
-      const sub = argv[1] ?? "ls";
-      if (sub === "show" && argv[2]) {
-        const run = await runtime.getRun(argv[2]);
-        if (!run) return { exitCode: 1, stdout: `Run not found: ${argv[2]}` };
+      const sub = effectiveArgv[1] ?? "ls";
+      if (sub === "show" && effectiveArgv[2]) {
+        const run = await runtime.getRun(effectiveArgv[2]);
+        if (!run) return { exitCode: 1, stdout: `Run not found: ${effectiveArgv[2]}` };
         return { exitCode: 0, stdout: JSON.stringify(run, null, 2), data: run };
       }
-      if (sub === "cancel" && argv[2]) {
-        const run = await runtime.cancelRun(argv[2]);
-        if (!run) return { exitCode: 1, stdout: `Run not found: ${argv[2]}` };
+      if (sub === "cancel" && effectiveArgv[2]) {
+        const run = await runtime.cancelRun(effectiveArgv[2]);
+        if (!run) return { exitCode: 1, stdout: `Run not found: ${effectiveArgv[2]}` };
         return { exitCode: 0, stdout: JSON.stringify(run, null, 2), data: run };
       }
       const runs = await runtime.listRuns();
@@ -235,8 +240,8 @@ export async function runYokerunCli(
 
     // `yoke sessions [ls|show|delete|checkpoints|rewind|fork <id>]`
     if (cmd === "sessions" || cmd === "session") {
-      const sub = argv[1] ?? "ls";
-      const sessionId = argv[2];
+      const sub = effectiveArgv[1] ?? "ls";
+      const sessionId = effectiveArgv[2];
       if (sub === "ls") {
         const sessions = await runtime.listSessions();
         const out = isJson
@@ -264,7 +269,7 @@ export async function runYokerunCli(
         return { exitCode: 0, stdout: JSON.stringify({ checkpoints }, null, 2), data: { checkpoints } };
       }
       if (sub === "rewind") {
-        const cp = getFlagValue(argv, "--checkpoint") ?? argv[3];
+        const cp = getFlagValue(argv, "--checkpoint") ?? effectiveArgv[3];
         if (!cp) return { exitCode: 1, stdout: "Error: --checkpoint <sha> required" };
         const res = await runtime.rewindSession(sessionId, cp, {
           files: !argv.includes("--no-files"),
@@ -283,19 +288,19 @@ export async function runYokerunCli(
 
     // `yoke sandbox [ls|exec|destroy]`
     if (cmd === "sandbox") {
-      const sub = argv[1] ?? "ls";
+      const sub = effectiveArgv[1] ?? "ls";
       if (sub === "ls") {
         const sandboxes = runtime.listSandboxes();
         return { exitCode: 0, stdout: JSON.stringify({ sandboxes }, null, 2), data: { sandboxes } };
       }
-      if (sub === "exec" && argv[2]) {
+      if (sub === "exec" && effectiveArgv[2]) {
         const command = getFlagValue(argv, "--cmd") ?? "pwd";
-        const res = await runtime.execInSandbox(argv[2], command);
+        const res = await runtime.execInSandbox(effectiveArgv[2], command);
         return { exitCode: res.status === 200 ? 0 : 1, stdout: JSON.stringify(res.body, null, 2), data: res.body };
       }
-      if (sub === "destroy" && argv[2]) {
-        const ok = await runtime.destroySandbox(argv[2]);
-        return { exitCode: ok ? 0 : 1, stdout: JSON.stringify({ destroyed: ok, sandboxId: argv[2] }), data: { destroyed: ok } };
+      if (sub === "destroy" && effectiveArgv[2]) {
+        const ok = await runtime.destroySandbox(effectiveArgv[2]);
+        return { exitCode: ok ? 0 : 1, stdout: JSON.stringify({ destroyed: ok, sandboxId: effectiveArgv[2] }), data: { destroyed: ok } };
       }
     }
 
@@ -329,8 +334,8 @@ export async function runYokerunCli(
         "--cwd",
       ]);
       const positional: string[] = [];
-      for (let i = 1; i < argv.length; i++) {
-        const a = argv[i]!;
+      for (let i = 1; i < effectiveArgv.length; i++) {
+        const a = effectiveArgv[i]!;
         if (flagsWithValues.has(a)) {
           i++;
           continue;
@@ -348,7 +353,10 @@ export async function runYokerunCli(
       const sandbox = (getFlagValue(argv, "--sandbox") as "local" | "srt-local" | "docker" | "modal" | undefined) ?? runtime.config.sandbox;
       const budgetStr = getFlagValue(argv, "--budget-usd");
       const iterStr = getFlagValue(argv, "--max-iterations");
-      const sessionId = getFlagValue(argv, "--session");
+      const continueLatest = effectiveArgv.includes("--continue") || effectiveArgv.includes("-c");
+      const sessionId =
+        getFlagValue(effectiveArgv, "--session") ??
+        (continueLatest ? (await runtime.getLatestSession())?.id : undefined);
 
       const renderer = createEventRenderer(io, { json: isJson, showReasoning });
       const result = await runtime.runObjective({
@@ -370,6 +378,7 @@ export async function runYokerunCli(
       renderer.finish(result.state, result.finalText);
 
       const summary = {
+        type: "run.summary",
         runId: result.runId,
         sessionId: result.sessionId,
         phase: result.state.phase,
@@ -380,6 +389,9 @@ export async function runYokerunCli(
         cost: result.state.cost,
         finalText: result.finalText,
       };
+      if (isJson) {
+        io.stdout(JSON.stringify(summary) + "\n");
+      }
       return {
         exitCode: result.state.phase === "failed" || result.state.phase === "cancelled" ? 1 : 0,
         stdout: isJson ? JSON.stringify(summary) : result.finalText,
